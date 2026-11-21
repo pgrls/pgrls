@@ -3687,3 +3687,71 @@ def test_a_local_session_user_ends_with_its_transaction(tmp_path, change):
                      + "RESET ROLE;\nSET search_path = s1, public;\nCREATE TABLE t1 (id int);\n"})
     assert res.exit_code == 0, res.output
     assert ("s1", "t1") in {(t["schema"], t["name"]) for t in snap["tables"]}
+
+
+_T1_IN_S1 = "SET search_path = s1, public;\nCREATE TABLE t1 (id int);\n"
+
+
+def _tables(snap):
+    return {(t["schema"], t["name"]) for t in snap["tables"]}
+
+
+@pytest.mark.parametrize("files", [
+    {"000_a.sql": "CREATE SCHEMA s1 AUTHORIZATION alice;\nGRANT USAGE ON SCHEMA s1 TO alice;\n"
+                  "ALTER SCHEMA s1 OWNER TO bob;\nSET ROLE alice;\n" + _T1_IN_S1},
+    {"000_a.sql": "CREATE SCHEMA s1 AUTHORIZATION alice;\nGRANT USAGE ON SCHEMA s1 TO alice;\n"
+                  "REASSIGN OWNED BY alice TO bob;\nSET ROLE alice;\n" + _T1_IN_S1},
+    {"000_a.sql": "CREATE SCHEMA s1 AUTHORIZATION alice;\nSET ROLE alice;\n"
+                  "GRANT USAGE ON SCHEMA s1 TO CURRENT_USER;\nRESET ROLE;\n"
+                  "ALTER SCHEMA s1 OWNER TO bob;\nSET ROLE alice;\n" + _T1_IN_S1},
+    {"000_a.sql": "ALTER ROLE postgres SET role alice;\n",
+     "001_b.sql": "CREATE SCHEMA s1;\nGRANT USAGE ON SCHEMA s1 TO alice;\nSET SESSION AUTHORIZATION y;\n"
+                  "REASSIGN OWNED BY alice TO bob;\nSET ROLE alice;\n" + _T1_IN_S1},
+    {"000_a.sql": "ALTER ROLE postgres SET role alice;\n",
+     "001_b.sql": "CREATE SCHEMA s1;\nGRANT USAGE ON SCHEMA s1 TO alice;\nSET SESSION AUTHORIZATION y;\n"
+                  "ALTER SCHEMA s1 OWNER TO bob;\nSET ROLE alice;\n" + _T1_IN_S1},
+])
+def test_a_usage_granted_to_the_owner_passes_with_the_schema(tmp_path, files):
+    # Postgres merges it into the owner's own entry, which the new owner takes.
+    res, snap = _migrations_snapshot(tmp_path, files)
+    assert res.exit_code != 0 or ("public", "t1") in _tables(snap)
+
+
+_ADP = "ALTER DEFAULT PRIVILEGES FOR ROLE alice "
+_ALICE_S1 = "CREATE SCHEMA s1 AUTHORIZATION alice;\nSET ROLE alice;\n" + _T1_IN_S1
+
+
+@pytest.mark.parametrize("sql", [
+    _ADP + "REVOKE USAGE ON SCHEMAS FROM alice;\n" + _ALICE_S1,
+    _ADP + "REVOKE USAGE ON SCHEMAS FROM alice;\nSET ROLE alice;\nCREATE SCHEMA s1;\n" + _T1_IN_S1,
+    _ADP + "GRANT USAGE ON SCHEMAS TO bob;\n" + _ADP + "REVOKE ALL ON SCHEMAS FROM alice;\n" + _ALICE_S1,
+    _ADP + "REVOKE ALL ON SCHEMAS FROM alice;\n" + _ADP + "GRANT USAGE ON SCHEMAS TO bob;\n" + _ALICE_S1,
+    "SET ROLE alice;\nALTER DEFAULT PRIVILEGES REVOKE USAGE ON SCHEMAS FROM CURRENT_USER;\n"
+    "RESET ROLE;\n" + _ALICE_S1,
+    _ADP + "REVOKE USAGE ON SCHEMAS FROM alice;\nCREATE SCHEMA s1 AUTHORIZATION alice;\n"
+           "ALTER SCHEMA s1 OWNER TO bob;\nSET ROLE bob;\n" + _T1_IN_S1,
+])
+def test_a_default_revoking_usage_on_schemas_takes_the_owners(tmp_path, sql):
+    res, snap = _migrations_snapshot(tmp_path, {"000_a.sql": sql})
+    assert res.exit_code != 0 or ("public", "t1") in _tables(snap)
+
+
+@pytest.mark.parametrize("sql", [
+    _ADP + "REVOKE ALL ON SCHEMAS FROM alice;\n" + _ALICE_S1,  # the empty ACL: no default
+    "ALTER DEFAULT PRIVILEGES REVOKE USAGE ON SCHEMAS FROM alice;\n" + _ALICE_S1,  # not alice's
+    _ADP + "REVOKE USAGE ON SCHEMAS FROM bob;\n" + _ALICE_S1,
+    _ADP + "REVOKE GRANT OPTION FOR USAGE ON SCHEMAS FROM alice;\n" + _ALICE_S1,
+])
+def test_a_default_that_leaves_the_owners_usage(tmp_path, sql):
+    res, snap = _migrations_snapshot(tmp_path, {"000_a.sql": sql})
+    assert res.exit_code == 0, res.output
+    assert ("s1", "t1") in _tables(snap)
+
+
+def test_session_user_under_a_role_setting_is_the_connecting_role(tmp_path):
+    res, snap = _migrations_snapshot(tmp_path, {
+        "000_a.sql": "ALTER ROLE postgres SET role alice;\n",
+        "001_b.sql": "CREATE SCHEMA s1 AUTHORIZATION alice;\n"
+                     "REVOKE USAGE ON SCHEMA s1 FROM SESSION_USER;\nSET ROLE alice;\n" + _T1_IN_S1})
+    assert res.exit_code == 0, res.output
+    assert ("s1", "t1") in _tables(snap)
