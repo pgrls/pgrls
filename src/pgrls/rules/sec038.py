@@ -68,6 +68,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from pgrls._render_common import row_value
 from pgrls.model import Schema, policy_id
 from pgrls.rules._allowlist import parse_policy_id_allowlist
 from pgrls.violations import Severity, Violation
@@ -120,7 +121,7 @@ def _format_message(policy: Any, table: Any, witness: dict[str, object]) -> str:
     # retained only as the message hook for a future "satisfiable read"
     # criterion (amendment #6).
     if witness:  # pragma: no cover - anon_read_counterexample always returns {} in v1
-        pairs = ", ".join(f"{k}={v!r}" for k, v in sorted(witness.items()))
+        pairs = ", ".join(f"{k}={row_value(v)}" for k, v in sorted(witness.items()))
         artifact = (
             f" For example, a row with {{{pairs}}} is visible to an "
             "unauthenticated client."
