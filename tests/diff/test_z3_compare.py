@@ -1949,3 +1949,22 @@ def test_a_leaking_rows_string_prints_as_an_sql_literal():
     assert _format_counterexample({"label": "back\\slash", "s": "it's", "n": None, "i": 5}) == (
         "{label='back\\slash', s='it''s', n=NULL, i=5}")
 
+
+
+def test_a_leaking_rows_control_character_prints_as_an_escape_string():
+    from pgrls._render_common import row_value
+    assert row_value("a\nb\\c't\x07") == "E'a\\nb\\\\c''t\\x07'"
+
+
+def test_nested_nullifs_translate_in_linear_time():
+    from pgrls.diff.ast_compare import compare_predicates
+    # Each NULLIF's `=` test reuses its translated operands; translating
+    # them again doubled the work per level (depth 16 took ~40 s).
+    import time
+    expr = "i"
+    for k in range(24):
+        expr = f"NULLIF({expr}, {k})"
+    start = time.monotonic()
+    assert compare_predicates(f"{expr} IS NULL", f"NOT ({expr} IS NOT NULL)",
+                              column_types={"i": "integer"}) == "semantic_equivalent"
+    assert time.monotonic() - start < 10

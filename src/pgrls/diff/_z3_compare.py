@@ -262,6 +262,9 @@ class _Context:
         self.string_reads: dict[str, set[str]] = {}
         self.value_reads: dict[tuple[str, str | None], set[str]] = {}
         self.list_members: set[int] = set()
+        # A NULLIF's operands, already translated, by node id: its `=` test
+        # reuses them, so nested NULLIFs translate in linear time.
+        self.translated: dict[int, Any] = {}
         # A column's last name → how it is spelled (see `_column_key`).
         self.spellings: dict[str, tuple[str, ...]] = {}
         # Phase 3 — opaque expressions (function calls,
@@ -1762,6 +1765,8 @@ def _anon_3vl(
     Every call unwraps a scalar SubLink first, then checks the anon-NULL
     leaf BEFORE the generic FuncCall / SQLValueFunction branches.
     """
+    if id(node) in ctx.translated:
+        return ctx.translated[id(node)]
     inner = _unwrap_scalar_sublink(node)
     if inner is not node:
         # Its columns are the outer query's (see `subselect_depth`).
@@ -2010,30 +2015,42 @@ def _anon_3vl(
             # follows the operands where Postgres fixes it, or a predicate
             # always true (`j ->> 'k' IS NULL OR j IS NOT NULL`) reads as
             # sometimes false.
+            # Each operand is translated once, as `_resolve_3vl_operands`
+            # reads it (a bare column through a sub-select; anything else as
+            # written), and a NULLIF's `=` test reuses it.
             nulls = []
+            done = []
             for operand in (node.lexpr, node.rexpr):
-                operand = _unwrap_scalar_sublink(operand)
-                if isinstance(operand, ColumnRef):
-                    column = _column_key(operand, ctx)
+                if isinstance(_unwrap_scalar_sublink(operand), ColumnRef):
+                    column = _column_key(_unwrap_scalar_sublink(operand), ctx)
                     if not column:
                         return None
                     nulls.append(ctx.null_flag(column))
                 else:
-                    val = _as_val(_anon_3vl(operand, ctx, auth_funcs, assertions))
+                    result = _anon_3vl(operand, ctx, auth_funcs, assertions)
+                    val = _as_val(result)
                     if val is None:
                         return None
                     nulls.append(val.is_null)
+                    ctx.translated[id(operand)] = result
+                    done.append(id(operand))
             key = _canon(node)
             if node.kind == A_Expr_Kind.AEXPR_NULLIF:
                 # NULL exactly where its first argument is, or equals the second.
-                equal = _anon_binop(A_Expr(kind=A_Expr_Kind.AEXPR_OP, name=(String(sval="="),),
-                                           lexpr=node.lexpr, rexpr=node.rexpr),
-                                    ctx, auth_funcs, assertions)
+                try:
+                    equal = _anon_binop(A_Expr(kind=A_Expr_Kind.AEXPR_OP, name=(String(sval="="),),
+                                               lexpr=node.lexpr, rexpr=node.rexpr),
+                                        ctx, auth_funcs, assertions)
+                finally:
+                    for done_id in done:
+                        ctx.translated.pop(done_id, None)
                 is_null = z3.Or(nulls[0], equal.is_true if isinstance(equal, _TV)
                                 else ctx.opaque_null_flag(key))
             else:
                 # A JSON operator is strict: NULL where an operand is (and where
                 # the key or index is missing).
+                for done_id in done:
+                    ctx.translated.pop(done_id, None)
                 is_null = z3.Or(*nulls, ctx.opaque_null_flag(key))
             return _Val(value=ctx.opaque(key, z3.StringSort()), is_null=is_null)
         if node.kind == A_Expr_Kind.AEXPR_OP:
