@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import get_args
 
 from pgrls._html_common import html_page, resolve_generated_at, to_iso_z
+from pgrls._render_common import row_value
 from pgrls.diff.differ import Change, ChangeKind, Classification
 from pgrls.formatters import format_violations
 from pgrls.formatters._common import (
@@ -494,16 +495,17 @@ del _missing_kinds, _all_marker_kinds
 def _format_counterexample(cx: dict[str, object]) -> str:
     """Render a leaking-row counterexample as a copy-pasteable row literal.
 
-    ``{v!r}`` gives ``'abc'`` for strings, ``5`` for ints, ``True`` for
-    bools, ``3.5`` for reals — unambiguous and round-trippable — and a
-    ``None`` (a column the leak needs NULL) prints ``NULL``. An empty
+    A string prints as an SQL literal (``'it''s'``: Python's ``repr`` would
+    double a backslash and switch quotes); ``{v!r}`` gives ``5`` for ints,
+    ``True`` for bools, ``3.5`` for reals; and a ``None`` (a column the leak
+    needs NULL) prints ``NULL``. An empty
     dict can only be produced by the soundness gate when EVERY row leaks
     (``head ∧ ¬base`` is a tautology — e.g. an unsatisfiable base
     predicate), so "(any row)" is literally accurate there, not a guess.
     """
     if not cx:
         return "(any row — the old predicate rejected everything)"
-    parts = ", ".join(f"{k}={'NULL' if v is None else repr(v)}" for k, v in cx.items())
+    parts = ", ".join(f"{k}={row_value(v)}" for k, v in cx.items())
     return f"{{{parts}}}"
 
 

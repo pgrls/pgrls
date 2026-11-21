@@ -1927,3 +1927,25 @@ def test_a_json_field_read_or_a_nullif_is_an_opaque_value_in_a_diff():
                               "role = 'a' AND org_id = (auth.jwt() ->> 'team_id')::uuid") == (
         "requires_review")
 
+
+def test_a_json_read_or_nullif_is_null_where_postgres_makes_it():
+    # Its null-flag follows its operands: a predicate always true through one
+    # is no loosening when it becomes `true`.
+    from pgrls.diff.ast_compare import compare_predicates
+    types = {"i": "int4", "j": "jsonb", "s": "text"}
+    for base, head, verdict in (
+            ("NULLIF(i, 1) IS NOT NULL OR i = 1 OR i IS NULL", "true", "semantic_equivalent"),
+            ("(j ->> 'k') IS NULL OR j IS NOT NULL", "true", "semantic_equivalent"),
+            ("NULLIF(i, 1) IS NULL", "i = 1 OR i IS NULL", "semantic_equivalent"),
+            ("NULLIF(s, '') IS NULL", "s IS NULL", "semantic_tightened"),
+            # A missing key is NULL too.
+            ("(j ->> 'k') IS NOT NULL", "j IS NOT NULL", "semantic_loosened"),
+            ("j IS NOT NULL", "(j ->> 'k') IS NOT NULL", "semantic_tightened")):
+        assert compare_predicates(base, head, column_types=types) == verdict, (base, head)
+
+
+def test_a_leaking_rows_string_prints_as_an_sql_literal():
+    from pgrls.diff.formatters import _format_counterexample
+    assert _format_counterexample({"label": "back\\slash", "s": "it's", "n": None, "i": 5}) == (
+        "{label='back\\slash', s='it''s', n=NULL, i=5}")
+

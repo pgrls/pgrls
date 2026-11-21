@@ -2005,17 +2005,37 @@ def _anon_3vl(
         ):
             # The diff path keeps a JSON field read (`auth.jwt() ->> 'org_id'`)
             # or a NULLIF as an opaque value, as it does a function call: one
-            # free value and null-flag per distinct expression, shared by base
-            # and head, which can only leave an implication unproven.
+            # free value per distinct expression, shared by base and head,
+            # which can only leave an implication unproven. Its null-flag
+            # follows the operands where Postgres fixes it, or a predicate
+            # always true (`j ->> 'k' IS NULL OR j IS NOT NULL`) reads as
+            # sometimes false.
+            nulls = []
             for operand in (node.lexpr, node.rexpr):
                 operand = _unwrap_scalar_sublink(operand)
                 if isinstance(operand, ColumnRef):
-                    if not _column_key(operand, ctx):
+                    column = _column_key(operand, ctx)
+                    if not column:
                         return None
-                elif _anon_3vl(operand, ctx, auth_funcs, assertions) is None:
-                    return None
+                    nulls.append(ctx.null_flag(column))
+                else:
+                    val = _as_val(_anon_3vl(operand, ctx, auth_funcs, assertions))
+                    if val is None:
+                        return None
+                    nulls.append(val.is_null)
             key = _canon(node)
-            return _Val(value=ctx.opaque(key, z3.StringSort()), is_null=ctx.opaque_null_flag(key))
+            if node.kind == A_Expr_Kind.AEXPR_NULLIF:
+                # NULL exactly where its first argument is, or equals the second.
+                equal = _anon_binop(A_Expr(kind=A_Expr_Kind.AEXPR_OP, name=(String(sval="="),),
+                                           lexpr=node.lexpr, rexpr=node.rexpr),
+                                    ctx, auth_funcs, assertions)
+                is_null = z3.Or(nulls[0], equal.is_true if isinstance(equal, _TV)
+                                else ctx.opaque_null_flag(key))
+            else:
+                # A JSON operator is strict: NULL where an operand is (and where
+                # the key or index is missing).
+                is_null = z3.Or(*nulls, ctx.opaque_null_flag(key))
+            return _Val(value=ctx.opaque(key, z3.StringSort()), is_null=is_null)
         if node.kind == A_Expr_Kind.AEXPR_OP:
             return _anon_binop(node, ctx, auth_funcs, assertions)
         if node.kind in (A_Expr_Kind.AEXPR_OP_ANY, A_Expr_Kind.AEXPR_IN):

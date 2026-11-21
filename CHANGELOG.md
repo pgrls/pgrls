@@ -287,9 +287,13 @@ breaking changes — they will be called out in this file.
   which fails a `verify --strict` gate. A leak found only through such a
   decimal (`… OR n < 0.1`) is unverified too, and `verify` exits 0 on it.
   The cost runs the other way too: like a function call already, such a
-  value or truth beside an `OR` is reported as a conditional LEAK (no
-  witness row) even where Postgres admits no row (`… OR (a % 2) = 5`), so
-  a `verify` gate that passed can now fail.
+  value or truth beside an `OR` (or an `AND`: `b = COALESCE(a, 1) AND a = 1
+  AND b = 2`) is reported as a conditional LEAK (no witness row) even where
+  Postgres admits no row (`… OR (a % 2) = 5`), so a `verify` gate that passed
+  can now fail. In a diff, a function call's NULL is free of its arguments,
+  so a predicate always true through one (`lower(t) IS NULL OR t IS NOT
+  NULL` → `true`) reads as a loosening (DANGEROUS, no row); a JSON read's and
+  a `NULLIF`'s follow their operands.
 - Leaking rows from every prover print a character past Latin-1 (U+00FF) as
   itself, not Z3's `\u{…}`, and keep a backslash in a policy's string
   literal (`'\u{41}'` was taken for `'A'`). A character past U+2FFFF, where

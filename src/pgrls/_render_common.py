@@ -116,3 +116,14 @@ def make_dispatcher(
         return renderers[output_format](value)
 
     return render, formats
+
+
+def row_value(value: object) -> str:
+    """A leaking row's column value as it reads in SQL: a string as a literal
+    (`'it''s'`; Python's `repr` doubles a backslash and switches quotes), a
+    missing one as NULL."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    return repr(value)
