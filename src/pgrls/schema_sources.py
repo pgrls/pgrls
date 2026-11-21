@@ -1207,15 +1207,16 @@ class _Resolver:
         # them: the search path, the role, the session user (None for the
         # connecting one, which pgrls does not know).
         self.session: dict[str, Any] = {
-            "search_path": _DEFAULT_SEARCH_PATH, "role": None, "auth": None}
+            "search_path": _DEFAULT_SEARCH_PATH, "role": None, "auth": None,
+            # Whether the session user changed since the session began.
+            "auth_changed": False}
         self.local: dict[str, Any] = {}
         self.in_transaction = False
         self.inherited = False
         self.inherited_role = False
         # Which session the role a setting gives is the one of (see
-        # session_role), and whether the session user changed since.
+        # session_role).
         self.epoch = 0
-        self.auth_changed = False
         # A database's or role's setting the SQL makes: a session after it
         # (`snapshot --migrations`' next file, from its DISCARD ALL) starts
         # with it.
@@ -1307,7 +1308,7 @@ class _Resolver:
                 self.inherited |= self.next_inherited
                 self.inherited_role |= self.next_inherited_role
                 self.epoch += 1
-                self.auth_changed = False
+                self._set("auth_changed", False, local=False)
                 self._set("search_path", self._default(), local=False)
                 self._set("role", None, local=False)
                 self._set("auth", None, local=False)
@@ -1338,7 +1339,7 @@ class _Resolver:
                     # RESET ROLE goes back to the role a database's or role's
                     # setting gives the session, not to the session user (the
                     # one it started as, unless that changed).
-                    value = _SOME_ROLE if self.auth_changed else self.session_role
+                    value = _SOME_ROLE if self._get("auth_changed") else self.session_role
                 elif value is None and self.inherited_role and (
                         name == "session_authorization" or self._get("auth") is None):
                     # SET ROLE NONE, or back to the session user: the
@@ -1346,7 +1347,7 @@ class _Resolver:
                     value = _SOME_ROLE
                 if name == "session_authorization":
                     # It sets the session user, and the role back to it.
-                    self.auth_changed = True
+                    self._set("auth_changed", True, local=local)
                     self._set("auth", None if _unnamed(value) else value, local=local)
                 self._set("role", value if name == "role" or _unnamed(value) else None,
                           local=local)
@@ -1382,7 +1383,7 @@ class _Resolver:
                 if role is None and self.inherited_role and self._get("auth") is None:
                     role = _SOME_ROLE  # as SET ROLE NONE
                 if setting == "session_authorization":
-                    self.auth_changed = True
+                    self._set("auth_changed", True, local=is_local.val.boolval)
                     self._set("auth", role, local=is_local.val.boolval)
                 self._set("role", role if setting == "role" else None,
                           local=is_local.val.boolval)
@@ -1499,10 +1500,12 @@ class _Resolver:
         if role is None or schema in self.override:
             # (A CREATE SCHEMA's elements go in it as its owner.)
             return
-        # One pgrls cannot name may be a role the SQL revoked USAGE from: only
-        # what PUBLIC may use is certain then.
-        own = role != _SOME_ROLE and not (_unnamed(role) and any(
-            s == schema and r is not None for s, r in self.revoked))
+        # One pgrls cannot name may be a role the SQL revoked USAGE from, and
+        # a named one may be one the SQL revoked it from unnamed: only what
+        # PUBLIC may use is certain then.
+        own = role != _SOME_ROLE and not any(
+            s == schema and r is not None and r != role
+            and (_unnamed(role) or _unnamed(r)) for s, r in self.revoked)
         if (schema in ("public", "pg_catalog", "information_schema")
                 and (schema, None) not in self.revoked) or (
                 own and self.owners.get(schema) == role
@@ -1621,9 +1624,14 @@ class _Resolver:
         """A schema passes to a new owner, which takes the old one's privileges
         (`aclnewowner`): a USAGE the old one revoked from itself too."""
         old = self.owners.get(schema)
-        lost = (schema, old if old is not None else _CONNECTING_ROLE) in self.revoked
+        key = old if old is not None else _CONNECTING_ROLE
+        # (A revoke under another name may be the old owner's too.)
+        lost = any(s == schema and r is not None and (
+            r == key or _unnamed(old) or _unnamed(r)) for s, r in self.revoked)
         self.owners[schema] = new
-        (self.revoked.add if lost else self.revoked.discard)((schema, new))
+        # (None is PUBLIC's key: the connecting role's is its own.)
+        (self.revoked.add if lost else self.revoked.discard)(
+            (schema, new if new is not None else _CONNECTING_ROLE))
 
     def qualify(self, stmt: Any) -> None:
         """Qualify each relation `stmt` creates or names, and follow what it

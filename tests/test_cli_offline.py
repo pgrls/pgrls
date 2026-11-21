@@ -3635,3 +3635,55 @@ def test_usage_a_role_still_holds_after_a_revoke_or_transfer(tmp_path, files):
     res, snap = _migrations_snapshot(tmp_path, files)
     assert res.exit_code == 0, res.output
     assert ("app", "tt") in {(t["schema"], t["name"]) for t in snap["tables"]}
+
+
+@pytest.mark.parametrize("files", [
+    # A revoke from the role a setting gives, unnamed, reaches it by its name.
+    {"000_a.sql": "ALTER DATABASE postgres SET role alice;\n",
+     "001_b.sql": "CREATE SCHEMA s1 AUTHORIZATION alice;\nREVOKE USAGE ON SCHEMA s1 FROM CURRENT_USER;\n"
+                  "SET ROLE alice;\nSET search_path = s1, public;\nCREATE TABLE t1 (id int);\n"},
+    {"000_a.sql": "ALTER DATABASE postgres SET role alice;\n",
+     "001_b.sql": "CREATE SCHEMA s1;\nGRANT USAGE ON SCHEMA s1 TO alice;\n"
+                  "REVOKE USAGE ON SCHEMA s1 FROM CURRENT_USER;\nSET ROLE alice;\n"
+                  "SET search_path = s1, public;\nCREATE TABLE t1 (id int);\n"},
+    # ... and a new owner takes it, whichever name it was made under.
+    {"000_a.sql": "ALTER DATABASE postgres SET role alice;\n",
+     "001_b.sql": "CREATE SCHEMA s1;\nREVOKE USAGE ON SCHEMA s1 FROM alice;\nSET ROLE NONE;\n"
+                  "ALTER SCHEMA s1 OWNER TO bob;\nSET ROLE bob;\n"
+                  "SET search_path = s1, public;\nCREATE TABLE t1 (id int);\n"},
+    {"000_a.sql": "ALTER DATABASE postgres SET role bob;\n",
+     "001_b.sql": "CREATE SCHEMA s1;\nSET ROLE bob;\nREVOKE USAGE ON SCHEMA s1 FROM CURRENT_USER;\n"
+                  "ALTER SCHEMA s1 OWNER TO bob;\nSET ROLE bob;\n"
+                  "SET search_path = s1, public;\nCREATE TABLE t1 (id int);\n"},
+    # Through the connecting role, whose revoke is its own, not PUBLIC's.
+    {"000_a.sql": "CREATE SCHEMA s1 AUTHORIZATION alice;\nSET ROLE alice;\n"
+                  "REVOKE USAGE ON SCHEMA s1 FROM alice;\nRESET ROLE;\n"
+                  "ALTER SCHEMA s1 OWNER TO CURRENT_USER;\nALTER SCHEMA s1 OWNER TO bob;\n"
+                  "SET ROLE bob;\nSET search_path = s1, public;\nCREATE TABLE t1 (id int);\n"},
+])
+def test_a_revoke_reaches_a_role_under_any_name_it_has(tmp_path, files):
+    res, _ = _migrations_snapshot(tmp_path, files)
+    assert res.exit_code != 0 and "USAGE" in res.output, res.output
+
+
+def test_a_schema_passing_to_the_connecting_role_keeps_publics_revoke(tmp_path):
+    res, snap = _migrations_snapshot(tmp_path, {
+        "000_a.sql": "CREATE SCHEMA s1 AUTHORIZATION alice;\n"
+                     "REVOKE USAGE ON SCHEMA public FROM PUBLIC;\n"
+                     "ALTER SCHEMA public OWNER TO CURRENT_USER;\nSET ROLE alice;\n"
+                     "SET search_path = public, s1;\nCREATE TABLE t1 (id int);\n"})
+    assert res.exit_code != 0 or ("s1", "t1") in {(t["schema"], t["name"]) for t in snap["tables"]}
+
+
+@pytest.mark.parametrize("change", [
+    "BEGIN; SET LOCAL SESSION AUTHORIZATION bob; COMMIT;\n",
+    "BEGIN; SELECT set_config('session_authorization', 'bob', true); COMMIT;\n",
+])
+def test_a_local_session_user_ends_with_its_transaction(tmp_path, change):
+    # RESET ROLE then goes back to the role the session started as.
+    res, snap = _migrations_snapshot(tmp_path, {
+        "000_a.sql": "ALTER ROLE postgres SET role bob;\n",
+        "001_b.sql": "CREATE SCHEMA s1;\n" + change
+                     + "RESET ROLE;\nSET search_path = s1, public;\nCREATE TABLE t1 (id int);\n"})
+    assert res.exit_code == 0, res.output
+    assert ("s1", "t1") in {(t["schema"], t["name"]) for t in snap["tables"]}
