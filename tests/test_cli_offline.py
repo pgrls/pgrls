@@ -3580,3 +3580,58 @@ def test_a_role_a_setting_gives_creates_in_its_schema_in_one_file():
 def test_a_schema_the_role_a_setting_gives_made_is_not_another_roles(tmp_path, files):
     res, _ = _migrations_snapshot(tmp_path, files)
     assert res.exit_code != 0 and "USAGE" in res.output, res.output
+
+
+@pytest.mark.parametrize("files", [
+    # The role a setting gives may be the one the SQL revokes USAGE from.
+    {"001_a.sql": "ALTER DATABASE postgres SET role alice;\n",
+     "002_b.sql": "CREATE SCHEMA app;\nREVOKE USAGE ON SCHEMA app FROM alice;\n"
+                  "SET search_path = app, public;\nCREATE TABLE tt (id int);\n"},
+    {"001_a.sql": "ALTER DATABASE postgres SET role alice;\n",
+     "002_b.sql": "CREATE SCHEMA app;\nGRANT USAGE ON SCHEMA app TO CURRENT_USER;\n"
+                  "REVOKE USAGE ON SCHEMA app FROM alice;\n"
+                  "SET search_path = app, public;\nCREATE TABLE tt (id int);\n"},
+    # set_config('role', 'none') is SET ROLE NONE.
+    {"001_a.sql": "ALTER DATABASE postgres SET role alice;\n",
+     "002_b.sql": "CREATE SCHEMA app;\nSELECT set_config('role', 'none', false);\n"
+                  "SET search_path = app, public;\nCREATE TABLE tt (id int);\n"},
+    # A new owner takes the old one's revoke of its own USAGE.
+    {"001_a.sql": "CREATE SCHEMA app AUTHORIZATION alice;\nREVOKE USAGE ON SCHEMA app FROM alice;\n"
+                  "ALTER SCHEMA app OWNER TO bob;\nSET ROLE bob;\n"
+                  "SET search_path = app, public;\nCREATE TABLE tt (id int);\n"},
+    {"001_a.sql": "CREATE SCHEMA app AUTHORIZATION alice;\nREVOKE USAGE ON SCHEMA app FROM alice;\n"
+                  "REASSIGN OWNED BY alice TO bob;\nSET ROLE bob;\n"
+                  "SET search_path = app, public;\nCREATE TABLE tt (id int);\n"},
+    {"001_a.sql": "CREATE SCHEMA app;\nREVOKE USAGE ON SCHEMA app FROM CURRENT_USER;\n"
+                  "ALTER SCHEMA app OWNER TO bob;\nSET ROLE bob;\n"
+                  "SET search_path = app, public;\nCREATE TABLE tt (id int);\n"},
+    {"001_a.sql": "GRANT bob TO alice;\nALTER DATABASE postgres SET role alice;\n",
+     "002_b.sql": "CREATE SCHEMA app;\nREVOKE USAGE ON SCHEMA app FROM CURRENT_USER;\n"
+                  "REASSIGN OWNED BY CURRENT_USER TO bob;\nSET ROLE bob;\n"
+                  "SET search_path = app, public;\nCREATE TABLE tt (id int);\n"},
+])
+def test_a_revoked_usage_reaches_the_role_that_may_hold_it(tmp_path, files):
+    res, _ = _migrations_snapshot(tmp_path, files)
+    assert res.exit_code != 0 and "USAGE" in res.output, res.output
+
+
+@pytest.mark.parametrize("files", [
+    # Back to a session user pgrls knows.
+    {"001_a.sql": "ALTER DATABASE postgres SET role alice;\n",
+     "002_b.sql": "SET SESSION AUTHORIZATION bob;\nCREATE SCHEMA app;\nSET ROLE NONE;\n"
+                  "SET search_path = app, public;\nCREATE TABLE tt (id int);\n"},
+    # A revoke from one role leaves what PUBLIC may use.
+    {"001_a.sql": "ALTER DATABASE postgres SET role alice;\n",
+     "002_b.sql": "CREATE SCHEMA app;\nGRANT USAGE ON SCHEMA app TO PUBLIC;\n"
+                  "REVOKE USAGE ON SCHEMA app FROM alice;\n"
+                  "SET search_path = app, public;\nCREATE TABLE tt (id int);\n"},
+    # A new owner granted USAGE keeps it.
+    {"001_a.sql": "CREATE SCHEMA app AUTHORIZATION alice;\nGRANT USAGE ON SCHEMA app TO bob;\n"
+                  "REVOKE USAGE ON SCHEMA app FROM alice;\n"
+                  "ALTER SCHEMA app OWNER TO bob;\nSET ROLE bob;\n"
+                  "SET search_path = app, public;\nCREATE TABLE tt (id int);\n"},
+])
+def test_usage_a_role_still_holds_after_a_revoke_or_transfer(tmp_path, files):
+    res, snap = _migrations_snapshot(tmp_path, files)
+    assert res.exit_code == 0, res.output
+    assert ("app", "tt") in {(t["schema"], t["name"]) for t in snap["tables"]}

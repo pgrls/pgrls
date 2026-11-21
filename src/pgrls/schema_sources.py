@@ -1339,7 +1339,8 @@ class _Resolver:
                     # setting gives the session, not to the session user (the
                     # one it started as, unless that changed).
                     value = _SOME_ROLE if self.auth_changed else self.session_role
-                elif value is None and self.inherited_role:
+                elif value is None and self.inherited_role and (
+                        name == "session_authorization" or self._get("auth") is None):
                     # SET ROLE NONE, or back to the session user: the
                     # connecting role, which may not be the one it started as.
                     value = _SOME_ROLE
@@ -1378,7 +1379,10 @@ class _Resolver:
                 role = value.val.sval
                 # `none` exactly is no role (`'default'` is one so named).
                 role = None if setting == "role" and role == "none" else _truncated(role)
+                if role is None and self.inherited_role and self._get("auth") is None:
+                    role = _SOME_ROLE  # as SET ROLE NONE
                 if setting == "session_authorization":
+                    self.auth_changed = True
                     self._set("auth", role, local=is_local.val.boolval)
                 self._set("role", role if setting == "role" else None,
                           local=is_local.val.boolval)
@@ -1495,11 +1499,15 @@ class _Resolver:
         if role is None or schema in self.override:
             # (A CREATE SCHEMA's elements go in it as its owner.)
             return
+        # One pgrls cannot name may be a role the SQL revoked USAGE from: only
+        # what PUBLIC may use is certain then.
+        own = role != _SOME_ROLE and not (_unnamed(role) and any(
+            s == schema and r is not None for s, r in self.revoked))
         if (schema in ("public", "pg_catalog", "information_schema")
                 and (schema, None) not in self.revoked) or (
-                role != _SOME_ROLE and self.owners.get(schema) == role
+                own and self.owners.get(schema) == role
                 and (schema, role) not in self.revoked) or (
-                role != _SOME_ROLE and (schema, role) in self.usage) or (
+                own and (schema, role) in self.usage) or (
                 schema, None) in self.usage:
             return
         who = "a role a database's or role's setting gives" if _unnamed(role) else (
@@ -1609,6 +1617,14 @@ class _Resolver:
                 self._check_usage(entry)
                 found.append(entry)
 
+    def _transfer(self, schema: str, new: str | None) -> None:
+        """A schema passes to a new owner, which takes the old one's privileges
+        (`aclnewowner`): a USAGE the old one revoked from itself too."""
+        old = self.owners.get(schema)
+        lost = (schema, old if old is not None else _CONNECTING_ROLE) in self.revoked
+        self.owners[schema] = new
+        (self.revoked.add if lost else self.revoked.discard)((schema, new))
+
     def qualify(self, stmt: Any) -> None:
         """Qualify each relation `stmt` creates or names, and follow what it
         creates, drops and renames."""
@@ -1642,9 +1658,7 @@ class _Resolver:
         elif (isinstance(stmt, _pgast.AlterOwnerStmt)
               and stmt.objectType == ObjectType.OBJECT_SCHEMA):
             schema = str(getattr(stmt.object, "sval", ""))
-            self.owners[schema] = self.role_of(stmt.newowner)
-            # The new owner takes the old one's privileges.
-            self.revoked.discard((schema, self.owners[schema]))
+            self._transfer(schema, self.role_of(stmt.newowner))
         elif (isinstance(stmt, _pgast.GrantStmt) and stmt.objtype == ObjectType.OBJECT_SCHEMA
               and not (not stmt.is_grant and stmt.grant_option)  # GRANT OPTION FOR only
               and (stmt.privileges is None or any(
@@ -1676,7 +1690,7 @@ class _Resolver:
             to_role = self.role_of(stmt.newrole)
             for schema, owner in list(self.owners.items()):
                 if owner in from_roles and owner != _SOME_ROLE:
-                    self.owners[schema] = to_role
+                    self._transfer(schema, to_role)
                 elif _may_be(owner, from_roles):
                     self.owners[schema] = _SOME_ROLE
         elif (isinstance(stmt, _pgast.RenameStmt)
