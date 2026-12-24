@@ -27,12 +27,14 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import click
 import psycopg
 
 from pgrls import __version__
+from pgrls.attest import build_attestation, snapshot_text, summary_line
+from pgrls.attest import render as render_attestation
 from pgrls.baseline import (
     BaselineError,
     load_baseline,
@@ -79,6 +81,7 @@ from pgrls.matrix import render as render_matrix
 from pgrls.verify import (
     DEFAULT_AUTH_FUNCTIONS,
     VERIFY_FORMATS,
+    Mode,
     Verification,
     baseline_gucs_captured,
     build_verification,
@@ -2413,14 +2416,7 @@ def snapshot(
     snap = schema.to_snapshot()
     if offline_from_ddl:
         snap["source"] = "sql"
-    payload = json.dumps(snap, indent=2, ensure_ascii=False)
-    if output_path:
-        try:
-            Path(output_path).write_text(payload + "\n", encoding="utf-8")
-        except OSError as exc:
-            raise ToolError(f"Cannot write {output_path}: {exc}") from exc
-    else:
-        click.echo(payload)
+    _emit(snapshot_text(snap), output_path or None)
 
 
 # The starter config `pgrls init` writes, assembled from three parts: a
@@ -4169,6 +4165,99 @@ def report(
 
     rendered = render_report(build_report(schema), output_format)
     _emit(rendered, output_path)
+
+
+@main.command()
+@common_db_options
+@click.option(
+    "--auth-function",
+    "auth_functions",
+    multiple=True,
+    help=(
+        "Treat this function as an auth-context value in the proofs, in "
+        "addition to the defaults (auth.uid/role/jwt, current_setting), as "
+        "`pgrls verify --auth-function` does. Repeatable."
+    ),
+)
+@click.option(
+    "--output",
+    "-o",
+    "output_path",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Write the evidence file here instead of stdout.",
+)
+def attest(
+    database_url: str | None,
+    config_path: str | None,
+    schemas: str | None,
+    auth_functions: tuple[str, ...],
+    output_path: str | None,
+) -> None:
+    """Record what pgrls checked, and found, as one JSON evidence file.
+
+    For an audit trail: the time, the pgrls and Postgres versions, the schemas
+    scanned (and those that were not), a SHA-256 of the schema, the verdict of
+    every `pgrls verify` mode per table, the `pgrls report` posture, and each
+    lint rule's outcome — with disabled rules, configured exemptions and what
+    the proofs do not cover written in. Reads a live database.
+
+    It records and does not gate: a leak goes in the file and the exit code
+    stays 0. Use `pgrls verify` and `pgrls lint` as the CI gates.
+
+    `schema_sha256` is the hash of the file `pgrls snapshot -o` writes for the
+    same schema, so `shasum -a 256` checks it. The file is not signed; sign it
+    with a tool such as `cosign sign-blob`. It names your tables, policies and
+    any leak found, so treat it as confidential.
+    """
+    auth = set(DEFAULT_AUTH_FUNCTIONS) | {a.strip() for a in auth_functions if a.strip()}
+    with _connect_introspect_ctx(
+        config_path=config_path,
+        database_url=database_url,
+        schemas_csv=schemas,
+    ) as (config, conn, schema):
+        generated_at = datetime.now(timezone.utc)
+        row = conn.execute(
+            "SELECT pg_catalog.current_database(), "
+            "pg_catalog.current_setting('server_version'), "
+            "ARRAY(SELECT DISTINCT n.nspname::text FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.relkind IN ('r', 'p') AND n.nspname <> ALL (%s::text[]) "
+            "AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' "
+            "ORDER BY 1)",
+            (config.schemas,),
+        ).fetchone()
+    assert row is not None  # a SELECT of three expressions
+    database, postgres_version, not_scanned = row
+
+    try:
+        identity_columns = _identity_columns_from_config(config_path)
+        verifications = [
+            build_verification(
+                schema,
+                auth_functions=auth,
+                mode=mode,
+                anon_roles=_verify_anon_roles(mode, config.rule_options),
+                identity_columns=identity_columns,
+            )
+            for mode in get_args(Mode)
+        ]
+        attestation = build_attestation(
+            schema,
+            config=config,
+            rules=_runtime_rules(config),
+            violations=_run_rules(schema, config=config),
+            verifications=verifications,
+            auth_functions=auth,
+            database=database,
+            postgres_version=postgres_version,
+            schemas_not_scanned=not_scanned,
+            generated_at=generated_at,
+        )
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise ToolError(str(exc)) from exc
+    _emit(render_attestation(attestation), output_path)
+    click.echo(f"pgrls: {summary_line(attestation)}", err=True)
 
 
 @main.command()

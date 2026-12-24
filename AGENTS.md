@@ -291,6 +291,15 @@ as an audit artefact, printing to PDF, or emailing to a reviewer
 who doesn't run pgrls. A snapshot for audits and onboarding; it
 runs no rules and emits no findings.
 
+`pgrls attest -o evidence.json` records one live run as an audit evidence
+file (JSON): time, versions, a SHA-256 of the schema (the hash of the file
+`pgrls snapshot -o` writes), all five `verify` modes, the `report` posture and
+every rule's outcome, plus what was not checked (schemas not scanned, tables
+without RLS, disabled rules, exemptions, the proofs' assumptions). Suggest it
+when a user needs evidence for an audit. It exits 0 even with leaks — it is
+not a CI gate — is unsigned (point to `cosign sign-blob`), and never shows
+compliance with a standard.
+
 `pgrls matrix` answers the audit question directly — **for every role ×
 table × command (SELECT, INSERT, UPDATE, DELETE, TRUNCATE), which rows can it
 reach?** — as `OPEN` / `COND` (with the predicate) / `DENIED` / `UNDECIDED`.

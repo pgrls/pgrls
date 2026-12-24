@@ -398,6 +398,31 @@ pgrls report --database-url "$DATABASE_URL" --format html -o posture.html    # s
 
 Each table gets a coarse status — `protected` (RLS on, FORCE'd, ≥1 permissive policy), `not-forced` (RLS on with a permissive policy, but owner bypasses), `no-policies` (RLS on but no permissive policy → default-deny; covers zero policies *and* restrictive-only tables), `covered-by-parent` (a partition child whose RLS-enabled parent covers queries routed through it — credited when that parent is among the scanned schemas), or `rls-off` — plus an aggregate summary. It runs **no rules** and emits no findings; use `pgrls lint` for that.
 
+## Audit evidence — `pgrls attest`
+
+`pgrls attest` records what pgrls checked on a live database, and what it found, as one JSON file you can attach to an audit control:
+
+```bash
+pgrls attest --database-url "$DATABASE_URL" -o evidence.json
+pgrls snapshot --database-url "$DATABASE_URL" -o schema.json   # the schema it describes
+shasum -a 256 schema.json                                      # equals schema_sha256 in evidence.json
+```
+
+It holds the time, the pgrls and Postgres versions, a SHA-256 of the schema, the verdict of all five [`pgrls verify`](#prove-tenant-isolation--pgrls-verify) modes per table, the [`pgrls report`](#rls-posture--pgrls-report) posture, and every lint rule's outcome. Each verify mode says in plain words what its verdicts claim. What was *not* checked is written in too: schemas not scanned, tables without RLS, disabled rules and configured exemptions, rules that need an artifact this run did not have, and what the proofs assume.
+
+**It records; it does not gate.** A leak goes in the file and the exit code stays `0` — keep `pgrls verify` and `pgrls lint` as the CI gates. It is evidence of what pgrls found, not a statement that you meet any standard.
+
+`schema_sha256` matches a snapshot written by the same pgrls version from an unchanged schema.
+
+**Signing.** The file is not signed. To make later changes to it detectable, sign it with a tool made for that, such as [cosign](https://docs.sigstore.dev/cosign/signing/signing_with_blobs/):
+
+```bash
+cosign sign-blob --key cosign.key --bundle evidence.sigstore.json evidence.json
+cosign verify-blob --key cosign.pub --bundle evidence.sigstore.json evidence.json
+```
+
+Without `--key`, cosign signs with your login identity and publishes that identity in a public transparency log. The evidence file names your tables, policies and any leak found, so treat it as confidential.
+
 ## Who can access what — `pgrls matrix`
 
 Where `pgrls report` summarizes each table's posture, `pgrls matrix` answers the audit question directly: **for every role × table × command, which rows can it reach?** It covers `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE`, with one verdict per cell. It reads a live database and runs **no rules**.
