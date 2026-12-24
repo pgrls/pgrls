@@ -4205,11 +4205,15 @@ def attest(
     It records and does not gate: a leak goes in the file and the exit code
     stays 0. Use `pgrls verify` and `pgrls lint` as the CI gates.
 
-    `schema_sha256` is the hash of the file `pgrls snapshot -o` writes for the
-    same schema, so `shasum -a 256` checks it. The file is not signed; sign it
-    with a tool such as `cosign sign-blob`. It names your tables, policies and
-    any leak found, so treat it as confidential.
+    `schema_sha256` is the hash of the file `pgrls snapshot -o` writes when run
+    the same way (same pgrls version, `--schemas` and connecting role) on an
+    unchanged schema, so `shasum -a 256` checks it. The file is not signed;
+    sign it with a tool such as `cosign sign-blob`. It names your tables,
+    policies and any leak found, and copies rule options from the config, so
+    treat it as confidential.
     """
+    from pgrls.rules.sec021 import AXIS_IDENTITY_COLUMNS  # noqa: PLC0415
+
     auth = set(DEFAULT_AUTH_FUNCTIONS) | {a.strip() for a in auth_functions if a.strip()}
     with _connect_introspect_ctx(
         config_path=config_path,
@@ -4220,11 +4224,9 @@ def attest(
         row = conn.execute(
             "SELECT pg_catalog.current_database(), "
             "pg_catalog.current_setting('server_version'), "
-            "ARRAY(SELECT DISTINCT n.nspname::text FROM pg_catalog.pg_class c "
-            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE c.relkind IN ('r', 'p') AND n.nspname <> ALL (%s::text[]) "
-            "AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' "
-            "ORDER BY 1)",
+            "ARRAY(SELECT nspname::text FROM pg_catalog.pg_namespace "
+            "WHERE nspname <> ALL (%s::text[]) AND nspname <> 'information_schema' "
+            "AND nspname !~ '^pg_' ORDER BY 1)",
             (config.schemas,),
         ).fetchone()
     assert row is not None  # a SELECT of three expressions
@@ -4232,31 +4234,43 @@ def attest(
 
     try:
         identity_columns = _identity_columns_from_config(config_path)
+        modes: tuple[Mode, ...] = get_args(Mode)
+        anon_roles = {m: _verify_anon_roles(m, config.rule_options) for m in modes}
         verifications = [
             build_verification(
                 schema,
                 auth_functions=auth,
-                mode=mode,
-                anon_roles=_verify_anon_roles(mode, config.rule_options),
+                mode=m,
+                anon_roles=anon_roles[m],
                 identity_columns=identity_columns,
             )
-            for mode in get_args(Mode)
+            for m in modes
         ]
+        rules = _runtime_rules(config)
         attestation = build_attestation(
             schema,
             config=config,
-            rules=_runtime_rules(config),
-            violations=_run_rules(schema, config=config),
+            rules=rules,
+            # One rule at a time: a custom rule may stamp another id on its
+            # findings, which must not leave it recorded as a pass.
+            findings={
+                r.id: _run_rules(schema, config=config, rule_filter={r.id})
+                for r in rules
+                if r.id not in config.disable
+            },
             verifications=verifications,
+            anonymous_roles=anon_roles,
+            tenant_columns=identity_columns or AXIS_IDENTITY_COLUMNS,
             auth_functions=auth,
             database=database,
             postgres_version=postgres_version,
             schemas_not_scanned=not_scanned,
             generated_at=generated_at,
         )
+        rendered = render_attestation(attestation)
     except (TypeError, ValueError, RuntimeError) as exc:
         raise ToolError(str(exc)) from exc
-    _emit(render_attestation(attestation), output_path)
+    _emit(rendered, output_path)
     click.echo(f"pgrls: {summary_line(attestation)}", err=True)
 
 

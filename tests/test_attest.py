@@ -112,9 +112,9 @@ def test_attest_names_the_tables_no_proof_covers(pg_url, apply_sql) -> None:
 
 def test_attest_names_the_schemas_it_did_not_scan(pg_url, apply_sql) -> None:
     apply_sql(_SCHEMA + "CREATE SCHEMA billing; CREATE TABLE billing.cards (id int);")
-    assert _evidence(pg_url)["scope"]["schemas_not_scanned"] == ["billing"]
+    assert _evidence(pg_url)["scope"]["schemas_not_scanned"] == ["auth", "billing"]
     both = _evidence(pg_url, "--schemas", "public,billing")
-    assert both["scope"]["schemas_not_scanned"] == []
+    assert both["scope"]["schemas_not_scanned"] == ["auth"]
     assert "billing.cards" in both["rls_disabled_tables"]
 
 
@@ -194,6 +194,7 @@ def test_attest_says_on_stderr_what_it_recorded(pg_url, apply_sql) -> None:
     apply_sql(_SCHEMA)
     result = _attest(pg_url)
     assert "leak" in result.stderr and "1 table without RLS" in result.stderr
+    assert "1 schema not scanned" in result.stderr  # auth
 
 
 def test_attest_without_a_database_is_a_clean_error() -> None:
@@ -213,3 +214,87 @@ def test_attest_bad_rule_option_is_a_clean_error(pg_url, apply_sql, tmp_path, op
     result = _attest(pg_url, "--config", str(config))
     assert result.exit_code == 2, result.output
     assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("door", [
+    "CREATE VIEW api.good_v AS SELECT * FROM public.good",
+    "CREATE FUNCTION api.peek() RETURNS SETOF public.good LANGUAGE sql SECURITY DEFINER "
+    "AS 'SELECT * FROM public.good'",
+])
+def test_attest_names_an_unscanned_schema_that_holds_only_doors(pg_url, apply_sql, door) -> None:
+    # PostgREST's layout: tables in one schema, the API's views in another.
+    apply_sql(_SCHEMA + f"CREATE SCHEMA api; {door};")
+    assert "api" in _evidence(pg_url)["scope"]["schemas_not_scanned"]
+
+
+def test_attest_records_who_counts_as_anonymous_and_as_a_tenant(
+    pg_url, apply_sql, tmp_path
+) -> None:
+    # Each proof holds only for these: `TO web_anon USING (true)` is isolated
+    # from `anon`, not from an API that logs in as web_anon.
+    apply_sql(_SCHEMA)
+    proofs = {p["mode"]: p for p in _evidence(pg_url)["proofs"]}
+    for mode in ("anon", "escalation", "reachability"):
+        assert proofs[mode]["anonymous_roles"] == ["PUBLIC", "anon"]
+    for mode in ("cross-tenant", "write"):
+        assert "tenant_id" in proofs[mode]["tenant_columns"]
+        assert "anonymous_roles" not in proofs[mode]
+    config = tmp_path / "pgrls.toml"
+    config.write_text(
+        '[lint.rules.SEC004]\nanon_roles = ["web_anon"]\n'
+        '[lint.rules.SEC042]\nanon_roles = []\n'
+        '[lint.rules.SEC021]\nidentity_columns = ["status"]\n')
+    proofs = {p["mode"]: p for p in _evidence(pg_url, "--config", str(config))["proofs"]}
+    assert proofs["anon"]["anonymous_roles"] == ["web_anon"]
+    assert proofs["reachability"]["anonymous_roles"] == ["web_anon"]
+    # An empty list is read as the default set.
+    assert proofs["escalation"]["anonymous_roles"] == ["PUBLIC", "anon"]
+    assert proofs["write"]["tenant_columns"] == ["status"]
+
+
+def test_attest_credits_a_finding_to_the_rule_that_made_it(
+    pg_url, apply_sql, tmp_path, monkeypatch
+) -> None:
+    # A custom rule may stamp another id on its findings: no "pass" for it.
+    apply_sql(_SCHEMA)
+    (tmp_path / "acme_attest_rules.py").write_text(
+        "from pgrls.violations import Violation\n"
+        "class R:\n"
+        "    id = 'ACME001'; severity = 'error'; title = 't'\n"
+        "    def check(self, schema, options):\n"
+        "        return [Violation('ACME001a', 'error', 't', 'm', 'public.good')]\n"
+        "RULES = [R()]\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    config = tmp_path / "pgrls.toml"
+    config.write_text('[lint]\nextra_rules = ["acme_attest_rules"]\n')
+    rule = _rule(_evidence(pg_url, "--config", str(config)), "ACME001")
+    assert rule["status"] == "findings"
+    assert [f["rule_id"] for f in rule["findings"]] == ["ACME001a"]
+
+
+def test_attest_findings_match_lint(pg_url, apply_sql) -> None:
+    apply_sql(_SCHEMA)
+    lint = json.loads(CliRunner().invoke(
+        main, ["lint", "--database-url", pg_url, "--format", "json"]).stdout)["violations"]
+    found = [f for r in _evidence(pg_url)["rules"] for f in r.get("findings", [])]
+    key = ("rule_id", "severity", "location", "message")
+    assert [tuple(f[k] for k in key) for f in found] == [
+        tuple(v[k] for k in key) for v in lint]
+
+
+def test_attest_shows_a_lowered_severity(pg_url, apply_sql, tmp_path) -> None:
+    apply_sql(_SCHEMA)
+    config = tmp_path / "pgrls.toml"
+    config.write_text('[lint.rules.SEC004]\nseverity = "info"\n')
+    rule = _rule(_evidence(pg_url, "--config", str(config)), "SEC004")
+    assert (rule["severity"], rule["default_severity"]) == ("info", "error")
+    assert "default_severity" not in _rule(_evidence(pg_url), "SEC004")
+
+
+def test_attest_refuses_to_write_invalid_json(pg_url, apply_sql, tmp_path) -> None:
+    apply_sql(_SCHEMA)
+    config = tmp_path / "pgrls.toml"
+    config.write_text("[lint.rules.SEC001]\nweight = nan\n")
+    result = _attest(pg_url, "--config", str(config))
+    assert result.exit_code == 2, result.output
+    assert "NaN" not in result.stdout

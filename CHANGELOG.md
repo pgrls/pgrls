@@ -14,11 +14,12 @@ breaking changes — they will be called out in this file.
 - **`pgrls attest` — an audit evidence file.** One JSON document recording
   what pgrls checked on a live database and what it found: the time, the
   pgrls and Postgres versions, a SHA-256 of the schema, the verdicts of all
-  five `pgrls verify` modes (each with what its verdicts claim), the
+  five `pgrls verify` modes (each with what its verdicts claim, and the
+  anonymous roles or tenant columns it assumed), the
   `pgrls report` posture, and every lint rule's outcome. Schemas not scanned,
   tables without RLS, disabled rules, configured exemptions and the proofs'
   assumptions are listed as well. `schema_sha256` is the hash of the file
-  `pgrls snapshot -o` writes, so `shasum -a 256` checks it. It records and
+  `pgrls snapshot -o` writes when run the same way, so `shasum -a 256` checks it. It records and
   does not gate (exit 0 with a leak), holds no connection string, and is not
   signed: the README shows `cosign sign-blob`. (#228)
 

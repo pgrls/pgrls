@@ -408,11 +408,11 @@ pgrls snapshot --database-url "$DATABASE_URL" -o schema.json   # the schema it d
 shasum -a 256 schema.json                                      # equals schema_sha256 in evidence.json
 ```
 
-It holds the time, the pgrls and Postgres versions, a SHA-256 of the schema, the verdict of all five [`pgrls verify`](#prove-tenant-isolation--pgrls-verify) modes per table, the [`pgrls report`](#rls-posture--pgrls-report) posture, and every lint rule's outcome. Each verify mode says in plain words what its verdicts claim. What was *not* checked is written in too: schemas not scanned, tables without RLS, disabled rules and configured exemptions, rules that need an artifact this run did not have, and what the proofs assume.
+It holds the time, the pgrls and Postgres versions, a SHA-256 of the schema, the verdict of all five [`pgrls verify`](#prove-tenant-isolation--pgrls-verify) modes per table, the [`pgrls report`](#rls-posture--pgrls-report) posture, and every lint rule's outcome. Each verify mode says in plain words what its verdicts claim, and which roles it took to be anonymous or which columns it took to hold the tenant — check those match your setup. What was *not* checked is written in too: schemas not scanned, tables without RLS, disabled rules and configured exemptions, rules that need an artifact this run did not have, and what the proofs assume.
 
 **It records; it does not gate.** A leak goes in the file and the exit code stays `0` — keep `pgrls verify` and `pgrls lint` as the CI gates. It is evidence of what pgrls found, not a statement that you meet any standard.
 
-`schema_sha256` matches a snapshot written by the same pgrls version from an unchanged schema.
+`schema_sha256` matches a snapshot taken the same way from an unchanged schema: same pgrls version, same `--schemas`, and the same connecting role and session settings (a different `search_path` changes how Postgres prints a policy).
 
 **Signing.** The file is not signed. To make later changes to it detectable, sign it with a tool made for that, such as [cosign](https://docs.sigstore.dev/cosign/signing/signing_with_blobs/):
 
@@ -421,7 +421,7 @@ cosign sign-blob --key cosign.key --bundle evidence.sigstore.json evidence.json
 cosign verify-blob --key cosign.pub --bundle evidence.sigstore.json evidence.json
 ```
 
-Without `--key`, cosign signs with your login identity and publishes that identity in a public transparency log. The evidence file names your tables, policies and any leak found, so treat it as confidential.
+Without `--key`, cosign signs with your login identity and publishes that identity in a public transparency log. The evidence file names your tables, policies and any leak found, copies the rule options from your `pgrls.toml`, and can quote a value from a policy or a database setting a policy reads. Treat it as confidential.
 
 ## Who can access what — `pgrls matrix`
 

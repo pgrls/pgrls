@@ -34,30 +34,40 @@ FORMAT_VERSION = 1
 # What each mode's verdicts claim, for a reader who does not know pgrls.
 CLAIMS: dict[Mode, str] = {
     "anon": (
-        "isolated: the table's own policies let no unauthenticated session "
-        "read any row. Reads through a view or a function are the "
-        "reachability and escalation modes."
+        "isolated: the table's own policies let no unauthenticated session, "
+        "running as one of anonymous_roles, read any row. Reads through a "
+        "view or a function are the reachability and escalation modes."
     ),
     "cross-tenant": (
-        "isolated: the table's own policies let no session authenticated as "
-        "one tenant read another tenant's row."
+        "isolated: the table's own policies let no session of one tenant read "
+        "a row whose tenant column holds another tenant. Only a column named "
+        "in tenant_columns counts as the tenant column. What a signed-in "
+        "session reads through a view or a function is checked by no mode."
     ),
     "write": (
-        "isolated: the table's own policies let no session authenticated as "
-        "one tenant write or delete another tenant's row."
+        "isolated: the table's own policies let no session of one tenant "
+        "insert, update or delete a row whose tenant column holds another "
+        "tenant. Only a column named in tenant_columns counts as the tenant "
+        "column. TRUNCATE ignores policies and is not covered, and what a "
+        "signed-in session writes through a view or a function is checked by "
+        "no mode."
     ),
     "escalation": (
-        "Lists only the ways found past a table's policies: a low-trust role "
-        "that can become the table's owner, or a SECURITY DEFINER function "
-        "an unauthenticated session can call. leak: the path exposes rows. "
+        "Lists ways found past a table's policies: a low-trust role that is a "
+        "member of the table's owner, where RLS is not FORCE'd and the owner "
+        "is neither a superuser nor BYPASSRLS; or a SECURITY DEFINER function "
+        "one of anonymous_roles can call. leak: the path exposes rows. "
         "isolated: the path exposes nothing more than a direct read does — "
-        "NOT that the table is isolated; see the other modes. An empty list: "
-        "no such path was found."
+        "NOT that the table is isolated; see the other modes. An empty list "
+        "means only that no path of these two kinds was found in the scanned "
+        "schemas."
     ),
     "reachability": (
-        "Lists only tables an unauthenticated session can reach through a "
-        "view that runs as its owner. leak: the view exposes rows. An empty "
-        "list: no such view was found."
+        "Lists tables one of anonymous_roles can reach through a view that "
+        "runs as its owner. leak: the view exposes rows. isolated: the table "
+        "already gives an unauthenticated session every row directly, so the "
+        "view adds nothing — NOT that the table is isolated. An empty list "
+        "means only that no such view was found in the scanned schemas."
     ),
 }
 
@@ -65,18 +75,29 @@ LIMITS: tuple[str, ...] = (
     "Describes the scanned schemas as they were at generated_at. Any later "
     "change to a policy, grant, role, function or setting is not covered.",
     "unverified means pgrls makes no claim: neither safe nor unsafe.",
-    "No proof covers a table listed in rls_disabled_tables or a schema listed "
-    "in scope.schemas_not_scanned.",
+    "No proof covers a table listed in rls_disabled_tables. Nothing in a "
+    "schema listed in scope.schemas_not_scanned was looked at, including "
+    "views and functions there that expose a scanned table.",
+    "An unauthenticated session is taken to run as one of the anonymous_roles "
+    "each proof lists. If your API uses another role for it, the anon, "
+    "escalation and reachability verdicts do not describe that session.",
     "Sessions are assumed to reach Postgres through an application or API "
     "that sets their identity. A client that can run SQL of its own can set "
     "the settings a policy reads and claim any tenant.",
     "The functions in scope.auth_functions are trusted to return the "
     "caller's identity.",
-    "Superusers and BYPASSRLS roles are not bound by policies. Materialized "
-    "view contents, replication, backups, and what a unique or foreign-key "
-    "error reveals are not covered by the proofs.",
+    "Policies do not bind superusers, BYPASSRLS roles, or the owner of a "
+    "table without FORCE ROW LEVEL SECURITY (posture shows force_rls), nor a "
+    "role that can become one of them. The owner of a table can also turn "
+    "FORCE off.",
+    "A query on a partitioned or inheritance parent is governed by the "
+    "parent's policies, not the child's.",
+    "TRUNCATE, materialized view contents, replication, backups, and what a "
+    "unique or foreign-key error reveals are not covered by the proofs.",
     "anon, cross-tenant and write read the policies, not the table's grants, "
     "so a leak may be on a table the session has no privilege on.",
+    "A rule with status pass reported nothing under the options shown. It is "
+    "a heuristic check, not a proof.",
 )
 
 # Rules that need an artifact a plain run does not have.
@@ -95,12 +116,26 @@ def snapshot_text(snapshot: Any) -> str:
     return json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n"
 
 
+def _assumptions(
+    mode: Mode,
+    anonymous_roles: dict[Mode, set[str] | None],
+    tenant_columns: set[str] | frozenset[str],
+) -> dict[str, list[str]]:
+    """The configured names a mode's verdicts hold for."""
+    if mode in ("cross-tenant", "write"):
+        return {"tenant_columns": sorted(tenant_columns)}
+    # `verify` reads an empty set as the default one.
+    return {"anonymous_roles": sorted(anonymous_roles[mode] or {"anon", "PUBLIC"})}
+
+
 def _rule_record(rule: Rule, config: Config, found: list[Violation]) -> dict[str, Any]:
     record: dict[str, Any] = {
         "rule_id": rule.id,
         "title": rule.title,
         "severity": config.severity_overrides.get(rule.id, rule.severity),
     }
+    if record["severity"] != rule.severity:
+        record["default_severity"] = rule.severity
     if rule.id in config.disable:
         record["status"] = "disabled"
     elif rule.id in _NEEDS_ARTIFACT:
@@ -109,7 +144,12 @@ def _rule_record(rule: Rule, config: Config, found: list[Violation]) -> dict[str
     elif found:
         record["status"] = "findings"
         record["findings"] = [
-            {"severity": v.severity, "location": v.location, "message": v.message}
+            {
+                "rule_id": v.rule_id,
+                "severity": v.severity,
+                "location": v.location,
+                "message": v.message,
+            }
             for v in found
         ]
     else:
@@ -125,18 +165,21 @@ def build_attestation(
     *,
     config: Config,
     rules: Sequence[Rule],
-    violations: Sequence[Violation],
+    findings: dict[str, list[Violation]],
     verifications: Sequence[Verification],
+    anonymous_roles: dict[Mode, set[str] | None],
+    tenant_columns: set[str] | frozenset[str],
     auth_functions: set[str] | frozenset[str],
     database: str,
     postgres_version: str,
     schemas_not_scanned: Sequence[str],
     generated_at: datetime,
 ) -> dict[str, Any]:
-    """Assemble the evidence document from analysis already run."""
-    by_rule: dict[str, list[Violation]] = {}
-    for v in violations:
-        by_rule.setdefault(v.rule_id, []).append(v)
+    """Assemble the evidence document from analysis already run.
+
+    `findings` is keyed by the rule that reported them, whatever id it stamped
+    on them.
+    """
     snapshot = snapshot_text(schema.to_snapshot())
     return {
         "format": FORMAT,
@@ -156,17 +199,24 @@ def build_attestation(
             t.qualified_name for t in schema.tables if not t.rls_enabled
         ),
         "proofs": [
-            {"claim": CLAIMS[v.mode], **json.loads(render_verify_json(v))}
+            {
+                "claim": CLAIMS[v.mode],
+                **_assumptions(v.mode, anonymous_roles, tenant_columns),
+                **json.loads(render_verify_json(v)),
+            }
             for v in verifications
         ],
         "posture": json.loads(render_report_json(build_report(schema))),
-        "rules": [_rule_record(r, config, by_rule.get(r.id, [])) for r in rules],
+        "rules": [_rule_record(r, config, findings.get(r.id, [])) for r in rules],
     }
 
 
 def render(attestation: dict[str, Any]) -> str:
     # `default=str`: a TOML date in a custom rule's options is no JSON type.
-    return json.dumps(attestation, indent=2, ensure_ascii=False, default=str)
+    # NaN is no JSON at all: a ValueError rather than an unreadable file.
+    return json.dumps(
+        attestation, indent=2, ensure_ascii=False, default=str, allow_nan=False
+    )
 
 
 def summary_line(attestation: dict[str, Any]) -> str:
@@ -177,9 +227,11 @@ def summary_line(attestation: dict[str, Any]) -> str:
     unverified = sum(p["summary"]["unverified"] for p in attestation["proofs"])
     off = len(attestation["rls_disabled_tables"])
     findings = sum(len(r.get("findings", [])) for r in attestation["rules"])
+    unseen = len(attestation["scope"]["schemas_not_scanned"])
     return (
         f"recorded {leaks} {pluralize(leaks, 'leak')} and {unverified} unverified "
         f"across {len(attestation['proofs'])} proof modes, "
         f"{off} {pluralize(off, 'table')} without RLS, "
+        f"{unseen} {pluralize(unseen, 'schema')} not scanned, "
         f"{findings} lint {pluralize(findings, 'finding')}."
     )
