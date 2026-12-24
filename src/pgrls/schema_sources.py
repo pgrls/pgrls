@@ -827,6 +827,14 @@ def schema_from_sql(sql: str, schemas: tuple[str, ...] = ("public",)) -> Schema:
         while up is not None and up in tables and up[0] not in schemas and up not in unseen:
             unseen.add(up)
             up = tables[up].partition_of
+    # The diff reads a string compared with a column by the column's type
+    # (`text` and `citext` read `'a'::text` otherwise). SQL alone cannot say
+    # what type a column ends up with — code it runs (a function, a trigger,
+    # an extension's), a search_path it changes, may change one out of
+    # sight — so the diff trusts none of an offline snapshot's (the declared
+    # type stays, for `generate` and `diff --apply`).
+    for builder in tables.values():
+        builder.columns = [replace(c, type_known=False) for c in builder.columns]
     return Schema(tables=tuple(b.build() for k, b in tables.items()
                                if k not in unseen and k[0] != _NOWHERE))
 

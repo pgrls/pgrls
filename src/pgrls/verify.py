@@ -95,7 +95,7 @@ from pgrls.diff._z3_compare import (
 )
 from pgrls._pg_catalog_functions import SQL_RUNNING_BUILTINS
 from pgrls.model import Policy, Schema
-from pgrls._render_common import make_dispatcher, pluralize, render_text_table
+from pgrls._render_common import make_dispatcher, pluralize, render_text_table, row_value
 from pgrls.formatters._common import safe_location
 from pgrls.formatters.sarif import format_sarif
 from pgrls.violations import Violation
@@ -2711,20 +2711,20 @@ def _witness_phrase(witness: dict[str, object] | None, mode: Mode = "anon") -> s
             )
         if not witness:
             return "another tenant's row can be written or deleted"
-        pairs = ", ".join(f"{k}={v!r}" for k, v in sorted(witness.items()))
+        pairs = ", ".join(f"{k}={row_value(v)}" for k, v in sorted(witness.items()))
         return f"another tenant's row with {pairs} can be written or deleted"
     if mode == "cross-tenant":
         if witness is None:
             return "a conditional cross-tenant leak — no single row characterizes it"
         if not witness:
             return "a row of any other tenant is readable"
-        pairs = ", ".join(f"{k}={v!r}" for k, v in sorted(witness.items()))
+        pairs = ", ".join(f"{k}={row_value(v)}" for k, v in sorted(witness.items()))
         return f"a row of another tenant with {pairs} is readable"
     if witness is None:
         return "a conditional leak — no single row characterizes it"
     if not witness:
         return "every row is anonymously readable"
-    pairs = ", ".join(f"{k}={v!r}" for k, v in sorted(witness.items()))
+    pairs = ", ".join(f"{k}={row_value(v)}" for k, v in sorted(witness.items()))
     return f"a row with {pairs} is anonymously readable"
 
 

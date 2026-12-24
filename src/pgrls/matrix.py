@@ -43,7 +43,7 @@ from datetime import datetime
 from typing import Any
 
 from pgrls._html_common import html_page, resolve_generated_at, to_iso_z
-from pgrls._render_common import make_dispatcher, pluralize, render_text_table
+from pgrls._render_common import make_dispatcher, pluralize, render_text_table, row_value
 from pgrls.access import (
     COMMANDS,
     AccessPath,
@@ -119,7 +119,7 @@ def _witness_short(proof: CellProof) -> str:
         return "conditional"
     if not proof.witness:
         return "every row"
-    return ", ".join(f"{k} = {v!r}" for k, v in sorted(proof.witness.items()))
+    return ", ".join(f"{k} = {row_value(v)}" for k, v in sorted(proof.witness.items()))
 
 
 def _proof_findings(
