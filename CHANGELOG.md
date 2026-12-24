@@ -10,6 +10,8 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-24
+
 ### Added
 - **`pgrls attest` — an audit evidence file.** One JSON document recording
   what pgrls checked on a live database and what it found: the time, the
