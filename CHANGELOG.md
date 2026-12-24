@@ -10,6 +10,8 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-24
+
 ### Added
 - **`pgrls matrix --prove` — a proven access map.** Every SELECT cell of the
   grid is checked with the Z3 provers `pgrls verify` uses: anonymous columns
