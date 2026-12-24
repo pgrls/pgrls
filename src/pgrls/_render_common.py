@@ -118,6 +118,12 @@ def make_dispatcher(
     return render, formats
 
 
+def _breaks_line(c: str) -> bool:
+    """A control character (C0, DEL, C1) or a Unicode line or paragraph
+    separator: one a terminal or `str.splitlines` may break a line at."""
+    return ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029"
+
+
 def row_value(value: object) -> str:
     """A leaking row's column value as it reads in SQL: a string as a literal
     (`'it''s'`; Python's `repr` doubles a backslash and switches quotes), one
@@ -126,10 +132,11 @@ def row_value(value: object) -> str:
     if value is None:
         return "NULL"
     if isinstance(value, str):
-        if not any(ord(c) < 32 or ord(c) == 127 for c in value):
+        if not any(_breaks_line(c) for c in value):
             return "'" + value.replace("'", "''") + "'"
         named = {"\\": "\\\\", "'": "''", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
         return "E'" + "".join(
-            named.get(c) or (f"\\x{ord(c):02x}" if ord(c) < 32 or ord(c) == 127 else c)
+            named.get(c) or (c if not _breaks_line(c) else f"\\x{ord(c):02x}" if ord(c) < 128
+                             else f"\\u{ord(c):04x}")
             for c in value) + "'"
     return repr(value)

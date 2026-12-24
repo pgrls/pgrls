@@ -265,6 +265,10 @@ class _Context:
         # A NULLIF's operands, already translated, by node id: its `=` test
         # reuses them, so nested NULLIFs translate in linear time.
         self.translated: dict[int, Any] = {}
+        # Each node's translation, per the context it was translated in (see
+        # `_anon_3vl`), and whether a node holds a volatile call.
+        self.memo: dict[tuple[int, ...], tuple[Any, ...]] = {}
+        self.volatile: dict[int, tuple[Any, bool]] = {}
         # A column's last name → how it is spelled (see `_column_key`).
         self.spellings: dict[str, tuple[str, ...]] = {}
         # Phase 3 — opaque expressions (function calls,
@@ -1767,6 +1771,85 @@ def _anon_3vl(
     """
     if id(node) in ctx.translated:
         return ctx.translated[id(node)]
+    if isinstance(node, ColumnRef) or _holds_volatile_call(node, ctx):
+        # A bare column is bound per comparison; a volatile call is
+        # evaluated per use (BETWEEN reads its operand twice).
+        return _anon_3vl_once(node, ctx, auth_funcs, assertions)
+    # A node reached again in the same context (BETWEEN's operand, an IN
+    # list's left side, a COALESCE retried as an opaque value) translates
+    # once, so nesting them takes linear time. The objects in the key are
+    # kept, so their ids are not reused.
+    key = (id(node), id(assertions), id(auth_funcs), int(ctx.unified),
+           ctx.kin_rounded, ctx.subselect_depth)
+    hit = ctx.memo.get(key)
+    if hit is not None and hit[0] is node and hit[1] is assertions and hit[2] is auth_funcs:
+        return hit[3]
+    result = _anon_3vl_once(node, ctx, auth_funcs, assertions)
+    ctx.memo[key] = (node, assertions, auth_funcs, result)
+    return result
+
+
+def _opaque_json_or_nullif(
+    node: A_Expr, ctx: _Context, auth_funcs: set[str], assertions: list[Any],
+    done: list[int],
+) -> Any:
+    """`_anon_3vl`'s JSON read / NULLIF on the diff path: an opaque value
+    whose null-flag follows its operands. Each operand it translates goes in
+    `ctx.translated` (its id in `done`, which the caller clears) for a
+    NULLIF's `=` test to reuse."""
+    nulls = []
+    for operand in (node.lexpr, node.rexpr):
+        if isinstance(_unwrap_scalar_sublink(operand), ColumnRef):
+            column = _column_key(_unwrap_scalar_sublink(operand), ctx)
+            if not column:
+                return None
+            nulls.append(ctx.null_flag(column))
+        else:
+            result = _anon_3vl(operand, ctx, auth_funcs, assertions)
+            val = _as_val(result)
+            if val is None:
+                return None
+            nulls.append(val.is_null)
+            ctx.translated[id(operand)] = result
+            done.append(id(operand))
+    key = _canon(node)
+    if node.kind == A_Expr_Kind.AEXPR_NULLIF:
+        # NULL exactly where its first argument is, or equals the second.
+        equal = _anon_binop(A_Expr(kind=A_Expr_Kind.AEXPR_OP, name=(String(sval="="),),
+                                   lexpr=node.lexpr, rexpr=node.rexpr),
+                            ctx, auth_funcs, assertions)
+        is_null = z3.Or(nulls[0], equal.is_true if isinstance(equal, _TV)
+                        else ctx.opaque_null_flag(key))
+    else:
+        # A JSON operator is strict: NULL where an operand is (and where
+        # the key or index is missing).
+        is_null = z3.Or(*nulls, ctx.opaque_null_flag(key))
+    return _Val(value=ctx.opaque(key, z3.StringSort()), is_null=is_null)
+
+
+def _holds_volatile_call(node: Any, ctx: _Context) -> bool:
+    """Whether `node` calls a built-in VOLATILE function (`_VOLATILE_CALL`)
+    anywhere in it; cached per node."""
+    hit = ctx.volatile.get(id(node))
+    if hit is not None and hit[0] is node:
+        return hit[1]
+    found = False
+    if isinstance(node, (list, tuple)):
+        found = any(_holds_volatile_call(item, ctx) for item in node)
+    elif isinstance(node, Node):
+        qualified = func_name_parts(node)[0] if isinstance(node, FuncCall) else None
+        found = bool(qualified and _VOLATILE_CALL.search(f"{qualified}(")) or any(
+            _holds_volatile_call(getattr(node, attr), ctx) for attr in node
+            if isinstance(getattr(node, attr), (Node, list, tuple)))
+    else:
+        return False
+    ctx.volatile[id(node)] = (node, found)
+    return found
+
+
+def _anon_3vl_once(
+    node: Any, ctx: _Context, auth_funcs: set[str], assertions: list[Any]
+) -> Any:
     inner = _unwrap_scalar_sublink(node)
     if inner is not node:
         # Its columns are the outer query's (see `subselect_depth`).
@@ -2018,41 +2101,12 @@ def _anon_3vl(
             # Each operand is translated once, as `_resolve_3vl_operands`
             # reads it (a bare column through a sub-select; anything else as
             # written), and a NULLIF's `=` test reuses it.
-            nulls = []
-            done = []
-            for operand in (node.lexpr, node.rexpr):
-                if isinstance(_unwrap_scalar_sublink(operand), ColumnRef):
-                    column = _column_key(_unwrap_scalar_sublink(operand), ctx)
-                    if not column:
-                        return None
-                    nulls.append(ctx.null_flag(column))
-                else:
-                    result = _anon_3vl(operand, ctx, auth_funcs, assertions)
-                    val = _as_val(result)
-                    if val is None:
-                        return None
-                    nulls.append(val.is_null)
-                    ctx.translated[id(operand)] = result
-                    done.append(id(operand))
-            key = _canon(node)
-            if node.kind == A_Expr_Kind.AEXPR_NULLIF:
-                # NULL exactly where its first argument is, or equals the second.
-                try:
-                    equal = _anon_binop(A_Expr(kind=A_Expr_Kind.AEXPR_OP, name=(String(sval="="),),
-                                               lexpr=node.lexpr, rexpr=node.rexpr),
-                                        ctx, auth_funcs, assertions)
-                finally:
-                    for done_id in done:
-                        ctx.translated.pop(done_id, None)
-                is_null = z3.Or(nulls[0], equal.is_true if isinstance(equal, _TV)
-                                else ctx.opaque_null_flag(key))
-            else:
-                # A JSON operator is strict: NULL where an operand is (and where
-                # the key or index is missing).
+            done: list[int] = []
+            try:
+                return _opaque_json_or_nullif(node, ctx, auth_funcs, assertions, done)
+            finally:
                 for done_id in done:
                     ctx.translated.pop(done_id, None)
-                is_null = z3.Or(*nulls, ctx.opaque_null_flag(key))
-            return _Val(value=ctx.opaque(key, z3.StringSort()), is_null=is_null)
         if node.kind == A_Expr_Kind.AEXPR_OP:
             return _anon_binop(node, ctx, auth_funcs, assertions)
         if node.kind in (A_Expr_Kind.AEXPR_OP_ANY, A_Expr_Kind.AEXPR_IN):
@@ -2499,7 +2553,7 @@ def _anon_any_array(
             _note_string_read(ctx, node.lexpr, [e])
     else:
         _note_string_read(ctx, node.lexpr, elements)
-    acc: _TV | None = None
+    members: list[_TV] = []
     for elem in elements:
         cmp_node = A_Expr(
             kind=A_Expr_Kind.AEXPR_OP,
@@ -2521,8 +2575,15 @@ def _anon_any_array(
         # `=` yields a _TV; anything else (None, or a _Val) → abstain whole.
         if not isinstance(tv, _TV):
             return None
-        acc = tv if acc is None else _kleene_or(acc, tv)
-    return acc
+        members.append(tv)
+    if not members:
+        return None
+    # Kleene OR in one flat step (`_kleene_or` folded pairwise nests too
+    # deep for the solver on a long list): TRUE where any member is, else
+    # NULL where any is.
+    some_true = z3.Or(*(m.is_true for m in members))
+    return _TV(is_true=some_true,
+               is_null=z3.And(z3.Or(*(m.is_null for m in members)), z3.Not(some_true)))
 
 
 def _anon_binop(

@@ -1968,3 +1968,37 @@ def test_nested_nullifs_translate_in_linear_time():
     assert compare_predicates(f"{expr} IS NULL", f"NOT ({expr} IS NOT NULL)",
                               column_types={"i": "integer"}) == "semantic_equivalent"
     assert time.monotonic() - start < 10
+
+
+def test_a_leaking_rows_unicode_line_break_prints_as_an_escape():
+    from pgrls._render_common import row_value
+    assert row_value("x\u2028y\x85") == "E'x\\u2028y\\u0085'"
+    assert row_value("plain é") == "'plain é'"
+
+
+@pytest.mark.parametrize("step", [
+    "CASE WHEN {e} IN ('a', 'b', 'c') THEN 'a' ELSE 'x' END",
+    "(({e}) BETWEEN 0 AND 10)::int",
+    "COALESCE(CASE WHEN {e} = 1 THEN 1 END, 2)",
+])
+def test_nested_in_between_and_coalesce_translate_in_linear_time(step):
+    # A node reached again in the same context (an IN list's left side,
+    # BETWEEN's operand, a COALESCE retried as an opaque value) translates
+    # once; translating it per use grew exponentially with depth.
+    import time
+    from pgrls.diff.ast_compare import compare_predicates
+    expr = "c"
+    for _ in range(16):
+        expr = step.format(e=expr)
+    start = time.monotonic()
+    compare_predicates(f"{expr} IS NULL OR t = 1", f"{expr} IS NULL OR t >= 1",
+                       column_types={"c": "integer", "t": "integer"})
+    assert time.monotonic() - start < 20
+
+
+def test_a_long_in_list_loosening_is_found_within_the_solver_timeout():
+    from pgrls.diff.ast_compare import compare_predicates
+    items = ", ".join(f"'s{j}'" for j in range(3000))
+    base = f"tenant_id = auth.uid() AND status IN ({items})"
+    assert compare_predicates(base, base.replace(" AND ", " OR ", 1),
+                              column_types={"status": "text", "tenant_id": "uuid"}) == "semantic_loosened"
