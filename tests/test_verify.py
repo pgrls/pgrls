@@ -4628,3 +4628,65 @@ def test_against_a_pre_v27_baseline_still_reports_a_new_escalation_leak() -> Non
     assert adjusted
     fixed_v = build_verification(fixed, mode="escalation")
     assert diff_verifications(fixed_v, head_v).new_leaks  # reported new
+
+
+@requires_z3
+@pytest.mark.parametrize("mode", ["cross-tenant", "write"])
+def test_owner_reach_withholds_a_proof_but_keeps_a_leak(mode) -> None:
+    # Granting the owner role to someone must not hide a leak the policies
+    # themselves have; only an `isolated` depends on who the caller is.
+    reach = _reach(("lowtrust", ("app_owner",)))
+    leaky = _policy("tenant_id = auth.uid() OR id IS NOT NULL OR id IS NULL")
+    tight = _policy("tenant_id = auth.uid()")
+    for members in ((), reach):
+        v = build_verification(
+            Schema(
+                tables=(
+                    _owned("leaky", "app_owner", policies=(leaky,)),
+                    _owned("tight", "app_owner", policies=(tight,)),
+                    _owned("denied", "app_owner", policies=()),
+                ),
+                owner_reachable_members=members,
+            ),
+            mode=mode,
+        )
+        assert _verdict(v, "public.leaky") == "leak"
+        expected = "unverified" if members else "isolated"
+        assert _verdict(v, "public.tight") == expected
+        assert _verdict(v, "public.denied") == expected
+
+
+@requires_z3
+@pytest.mark.parametrize("mode", ["cross-tenant", "write"])
+def test_against_reports_a_leak_as_new_when_the_owner_was_already_reachable(
+    mode, tmp_path, monkeypatch
+) -> None:
+    # The membership is in base and head alike; only the policy changed.
+    import pgrls.cli as cli
+    from pgrls.attest import snapshot_text
+    from pgrls.config import Config
+
+    def schema(sql: str) -> Schema:
+        return Schema(
+            tables=(_owned("docs", "app_owner", policies=(_policy(sql),)),),
+            owner_reachable_members=_reach(("lowtrust", ("app_owner",))),
+        )
+
+    tight = schema("tenant_id = auth.uid()")
+    leaky = schema("tenant_id = auth.uid() OR is_public")
+    base = tmp_path / "base.json"
+    base.write_text(snapshot_text(tight.to_snapshot()))
+    for head, code, new in ((leaky, 1, ["public.docs"]), (tight, 0, [])):
+        monkeypatch.setattr(
+            cli, "_connect_and_introspect", lambda head=head, **_: (Config(), head)
+        )
+        result = CliRunner().invoke(
+            main,
+            ["verify", "--mode", mode, "--against", str(base), "--format", "json",
+             "--strict"],
+        )
+        assert result.exit_code == code, result.output
+        delta = json.loads(result.stdout)
+        assert [t["table"] for t in delta["new_leaks"]] == new
+        assert delta["preexisting_leaks"] == []
+        assert delta["new_unverified"] == []  # withheld in the base too

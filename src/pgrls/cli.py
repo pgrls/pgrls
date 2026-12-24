@@ -27,12 +27,14 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import click
 import psycopg
 
 from pgrls import __version__
+from pgrls.attest import build_attestation, snapshot_text, summary_line
+from pgrls.attest import render as render_attestation
 from pgrls.baseline import (
     BaselineError,
     load_baseline,
@@ -79,6 +81,7 @@ from pgrls.matrix import render as render_matrix
 from pgrls.verify import (
     DEFAULT_AUTH_FUNCTIONS,
     VERIFY_FORMATS,
+    Mode,
     Verification,
     baseline_gucs_captured,
     build_verification,
@@ -86,6 +89,7 @@ from pgrls.verify import (
     render_delta_json,
     render_delta_text,
 )
+from pgrls.rules.sec021 import AXIS_IDENTITY_COLUMNS
 from pgrls.verify import render as render_verify
 from pgrls.verify import render_sarif as render_verify_sarif
 from pgrls.probe import run_probe
@@ -1171,6 +1175,7 @@ def _connect_introspect_ctx(
     database_url: str | None,
     schemas_csv: str | None,
     fail_on: str | None = None,
+    isolation: psycopg.IsolationLevel | None = None,
 ) -> Iterator[tuple[Config, psycopg.Connection[Any], Schema]]:
     """Like `_connect_and_introspect`, but keeps the connection open.
 
@@ -1181,7 +1186,8 @@ def _connect_introspect_ctx(
     rollback-on-exception semantics still apply. The psycopg / value
     error rewrapping matches the read-only variant; errors raised by the
     caller's `with` body (e.g. a fixer's `TypeError`, or a `ToolError`)
-    propagate unchanged.
+    propagate unchanged. `isolation` sets the transaction's isolation level
+    (REPEATABLE READ runs every query on one snapshot).
     """
     effective = _load_effective_config(
         config_path=config_path,
@@ -1192,6 +1198,7 @@ def _connect_introspect_ctx(
     assert effective.database_url is not None  # guaranteed above
     try:
         with psycopg.connect(effective.database_url) as conn:
+            conn.isolation_level = isolation
             schema = introspect(conn, schemas=effective.schemas)
             yield effective, conn, schema
     except psycopg.Error as exc:
@@ -2413,14 +2420,7 @@ def snapshot(
     snap = schema.to_snapshot()
     if offline_from_ddl:
         snap["source"] = "sql"
-    payload = json.dumps(snap, indent=2, ensure_ascii=False)
-    if output_path:
-        try:
-            Path(output_path).write_text(payload + "\n", encoding="utf-8")
-        except OSError as exc:
-            raise ToolError(f"Cannot write {output_path}: {exc}") from exc
-    else:
-        click.echo(payload)
+    _emit(snapshot_text(snap), output_path or None)
 
 
 # The starter config `pgrls init` writes, assembled from three parts: a
@@ -4174,6 +4174,112 @@ def report(
 @main.command()
 @common_db_options
 @click.option(
+    "--auth-function",
+    "auth_functions",
+    multiple=True,
+    help=(
+        "Treat this function as an auth-context value in the proofs, in "
+        "addition to the defaults (auth.uid/role/jwt, current_setting), as "
+        "`pgrls verify --auth-function` does. Repeatable."
+    ),
+)
+@click.option(
+    "--output",
+    "-o",
+    "output_path",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Write the evidence file here instead of stdout.",
+)
+def attest(
+    database_url: str | None,
+    config_path: str | None,
+    schemas: str | None,
+    auth_functions: tuple[str, ...],
+    output_path: str | None,
+) -> None:
+    """Record what pgrls checked, and found, as one JSON evidence file.
+
+    For an audit trail: the time, the pgrls and Postgres versions, the schemas
+    scanned (and those that were not), a SHA-256 of the schema, the verdict of
+    every `pgrls verify` mode per table, the `pgrls report` posture, and each
+    lint rule's outcome — with disabled rules, configured exemptions and what
+    the proofs do not cover written in. Reads a live database.
+
+    It records and does not gate: a leak goes in the file and the exit code
+    stays 0. Use `pgrls verify` and `pgrls lint` as the CI gates.
+
+    `schema_sha256` is the hash of the file `pgrls snapshot -o` writes when run
+    the same way (same pgrls version, `--schemas` and connecting role) with
+    the schema and the server's roles unchanged, so `shasum -a 256` checks it. The file is not signed;
+    sign it with a tool such as `cosign sign-blob`. It names your tables,
+    policies and any leak found, and copies rule options from the config, so
+    treat it as confidential.
+    """
+    auth = set(DEFAULT_AUTH_FUNCTIONS) | {a.strip() for a in auth_functions if a.strip()}
+    generated_at = datetime.now(timezone.utc)
+    with _connect_introspect_ctx(
+        config_path=config_path,
+        database_url=database_url,
+        schemas_csv=schemas,
+        isolation=psycopg.IsolationLevel.REPEATABLE_READ,
+    ) as (config, conn, schema):
+        row = conn.execute(
+            "SELECT pg_catalog.current_database(), "
+            "pg_catalog.current_setting('server_version'), "
+            "ARRAY(SELECT nspname::text FROM pg_catalog.pg_namespace "
+            "WHERE nspname <> ALL (%s::text[]) AND nspname <> 'information_schema' "
+            "AND nspname !~ '^pg_' ORDER BY 1)",
+            (config.schemas,),
+        ).fetchone()
+    assert row is not None  # a SELECT of three expressions
+    database, postgres_version, not_scanned = row
+
+    try:
+        identity_columns = _identity_columns_from_config(config_path)
+        modes: tuple[Mode, ...] = get_args(Mode)
+        anon_roles = {m: _verify_anon_roles(m, config.rule_options) for m in modes}
+        verifications = [
+            build_verification(
+                schema,
+                auth_functions=auth,
+                mode=m,
+                anon_roles=anon_roles[m],
+                identity_columns=identity_columns,
+            )
+            for m in modes
+        ]
+        rules = _runtime_rules(config)
+        attestation = build_attestation(
+            schema,
+            config=config,
+            rules=rules,
+            # One rule at a time: a custom rule may stamp another id on its
+            # findings, which must not leave it recorded as a pass.
+            findings={
+                r.id: _run_rules(schema, config=config, rule_filter={r.id})
+                for r in rules
+                if r.id not in config.disable
+            },
+            verifications=verifications,
+            anonymous_roles=anon_roles,
+            tenant_columns=identity_columns or AXIS_IDENTITY_COLUMNS,
+            auth_functions=auth,
+            database=database,
+            postgres_version=postgres_version,
+            schemas_not_scanned=not_scanned,
+            generated_at=generated_at,
+        )
+        rendered = render_attestation(attestation)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise ToolError(str(exc)) from exc
+    _emit(rendered, output_path)
+    click.echo(f"pgrls: {summary_line(attestation)}", err=True)
+
+
+@main.command()
+@common_db_options
+@click.option(
     "--roles",
     "roles_csv",
     default=None,
@@ -4773,7 +4879,14 @@ def verify(
                     err=True,
                 )
         base_verification = build_verification(base_schema, auth_functions=auth, mode=mode, anon_roles=anon_roles, identity_columns=identity_columns)  # type: ignore[arg-type]
-        delta = diff_verifications(base_verification, verification)
+        base_policies = (
+            build_verification(base_schema, auth_functions=auth, mode=mode, anon_roles=anon_roles, identity_columns=identity_columns, _skip_owner_reach_gate=True)  # type: ignore[arg-type]
+            if mode in ("cross-tenant", "write")
+            else None
+        )
+        delta = diff_verifications(
+            base_verification, verification, base_policies=base_policies
+        )
         if output_format == "sarif":
             # The gate is "no NEW leak", so introduced leaks become SARIF error
             # results (pre-existing leaks are the baseline, not this change's

@@ -419,7 +419,12 @@ class LeakDelta:
         }
 
 
-def diff_verifications(base: Verification, head: Verification) -> LeakDelta:
+def diff_verifications(
+    base: Verification,
+    head: Verification,
+    *,
+    base_policies: Verification | None = None,
+) -> LeakDelta:
     """Classify a head Verification against a base one (same threat model).
 
     A *new* leak is a proven ``leak`` in head whose table was proven ``isolated``
@@ -430,6 +435,10 @@ def diff_verifications(base: Verification, head: Verification) -> LeakDelta:
     head is NOT counted as fixed — it may still leak, we just can no longer prove
     it (the symmetric counterpart of never crediting an unprovable base with a
     new leak).
+
+    ``base_policies`` is the base verified without the owner-reach gate. That
+    gate withholds a proof because of who may be connected, not because of the
+    policies, so it must not make a leak the policies gained look pre-existing.
     """
     # `reachability` emits one verdict per (view, table) DOOR, so keying on
     # the table name alone kept only the last door — and a change that closed
@@ -441,6 +450,8 @@ def diff_verifications(base: Verification, head: Verification) -> LeakDelta:
         return (t.qualified_name,)
 
     base_by = {key(base, t): t for t in base.tables}
+    graded = base if base_policies is None else base_policies
+    graded_by = {key(graded, t): t for t in graded.tables}
     head_by = {key(head, t): t for t in head.tables}
     new_leaks: list[TableVerdict] = []
     preexisting: list[TableVerdict] = []
@@ -448,7 +459,8 @@ def diff_verifications(base: Verification, head: Verification) -> LeakDelta:
     for t in head.tables:
         b = base_by.get(key(head, t))
         if t.verdict == "leak":
-            if b is None or b.verdict == "isolated":
+            g = graded_by.get(key(head, t))
+            if g is None or g.verdict == "isolated":
                 new_leaks.append(t)
             else:  # base leaked or was unverifiable → not caused by this change
                 preexisting.append(t)
@@ -481,6 +493,12 @@ def _rollup(proofs: list[PolicyProof]) -> Verdict:
     if any(p.verdict == "unverified" for p in proofs):
         return "unverified"
     return "isolated"
+
+
+def _owner_reach_verdict(table: Any, why: str) -> TableVerdict:
+    """No claim: a role that can act as the table's owner skips its policies."""
+    proof = PolicyProof(f"role:{table.owner}", "unverified", None, why)
+    return TableVerdict(table.qualified_name, "unverified", why, (proof,))
 
 
 def _write_ops(command: str) -> frozenset[str]:
@@ -758,30 +776,20 @@ def build_verification(
         # `GRANT appowner TO tb` on a non-FORCE'd table, tenant-b read and
         # overwrote tenant a's row while both modes reported PROVEN and
         # `--probe` said AGREE.
+        # It qualifies a proof, never a leak: a row the policies themselves
+        # hand over is exposed whoever else can bypass them.
+        owner_reach: str | None = None
         if mode in ("cross-tenant", "write") and not table.force_rls:
             reaching = xt_reachers_by_owner.get(table.owner or "")
             if reaching:
                 who = ", ".join(sorted(reaching))
-                why = (
+                owner_reach = (
                     f"{who} hold the privileges of owner {table.owner} and RLS "
                     "is not FORCE'd, so such a session never consults these "
                     "policies — the proof would hold only for a caller that is "
                     "not owner-equivalent; see verify --mode escalation and "
                     "SEC048"
                 )
-                tables.append(
-                    TableVerdict(
-                        table.qualified_name,
-                        "unverified",
-                        why,
-                        (
-                            PolicyProof(
-                                f"role:{table.owner}", "unverified", None, why
-                            ),
-                        ),
-                    )
-                )
-                continue
         relevant = [p for p in table.policies if p.command in commands]
         permissive = [p for p in relevant if p.permissive]
         restrictives = [p for p in relevant if not p.permissive]
@@ -790,7 +798,9 @@ def build_verification(
             # RLS on with no permissive policy for this mode's commands →
             # Postgres default-denies → trivially isolated.
             tables.append(
-                TableVerdict(
+                _owner_reach_verdict(table, owner_reach)
+                if owner_reach is not None
+                else TableVerdict(
                     table.qualified_name,
                     "isolated",
                     _NO_PERMISSIVE_DETAIL[mode],
@@ -915,6 +925,9 @@ def build_verification(
             else:
                 proofs.append(PolicyProof(policy.name, "isolated", None, None))
 
+        if owner_reach is not None and _rollup(proofs) != "leak":
+            tables.append(_owner_reach_verdict(table, owner_reach))
+            continue
         note = (
             f"restrictive {floor_kind} floor composed into the proof"
             if any(

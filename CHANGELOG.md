@@ -10,6 +10,32 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+### Added
+- **`pgrls attest` — an audit evidence file.** One JSON document recording
+  what pgrls checked on a live database and what it found: the time, the
+  pgrls and Postgres versions, a SHA-256 of the schema, the verdicts of all
+  five `pgrls verify` modes (each with what its verdicts claim, the
+  anonymous roles it assumed, and the column each policy's tenant proof is about), the
+  `pgrls report` posture, and every lint rule's outcome. Schemas not scanned,
+  tables without RLS, disabled rules, configured exemptions and the proofs'
+  assumptions are listed as well. `schema_sha256` is the hash of the file
+  `pgrls snapshot -o` writes when run the same way, so `shasum -a 256` checks it. It records and
+  does not gate (exit 0 with a leak), holds no connection string, and is not
+  signed: the README shows `cosign sign-blob`. (#228)
+
+### Changed
+- `pgrls snapshot -o` writes `\n` line endings on every platform, so the
+  file's hash is the same everywhere.
+
+### Fixed
+- **`pgrls verify --mode cross-tenant` / `write` keep a proven leak when a
+  role can act as the table's owner.** A member of the owner role of a table
+  without `FORCE` made the whole table `UNVERIFIED`, even one whose policies
+  leak on their own, so granting that membership turned a failing gate green.
+  Only a proof is now withheld; a `LEAK` stays a `LEAK`. With `--against`, a
+  leak the policies gained counts as new even if the baseline already had that
+  membership; it was reported as pre-existing.
+
 ## [0.58.0] - 2026-12-24
 
 ### Added
