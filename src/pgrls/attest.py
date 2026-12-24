@@ -20,11 +20,12 @@ from typing import Any
 
 from pgrls import __version__
 from pgrls.config import Config
+from pgrls.diff._z3_compare import cross_tenant_session_identity
 from pgrls.model import Schema
 from pgrls.report import build_report
 from pgrls.report import render_json as render_report_json
 from pgrls.rules import Rule
-from pgrls.verify import Mode, Verification
+from pgrls.verify import Mode, Verification, checked_ast
 from pgrls.verify import render_json as render_verify_json
 from pgrls.violations import Violation
 
@@ -39,28 +40,32 @@ CLAIMS: dict[Mode, str] = {
         "view or a function are the reachability and escalation modes."
     ),
     "cross-tenant": (
-        "isolated: the table's own policies let no session of one tenant read "
-        "a row whose tenant column holds another tenant. Only a column named "
-        "in tenant_columns counts as the tenant column. What a signed-in "
-        "session reads through a view or a function is checked by no mode."
+        "isolated: the table's own policies let no session that carries one "
+        "tenant's identity read a row whose tenant_column holds another. "
+        "tenant_column is given per policy: the one column it compares with "
+        "the session. other_tenant_columns are columns of the table that may "
+        "hold a tenant too and that the proof says nothing about. What a "
+        "signed-in session reads through a view or a function is checked by "
+        "no mode."
     ),
     "write": (
-        "isolated: the table's own policies let no session of one tenant "
-        "insert, update or delete a row whose tenant column holds another "
-        "tenant. Only a column named in tenant_columns counts as the tenant "
-        "column. TRUNCATE ignores policies and is not covered, and what a "
-        "signed-in session writes through a view or a function is checked by "
-        "no mode."
+        "isolated: the table's own policies let no session that carries one "
+        "tenant's identity insert, update or delete a row whose tenant_column "
+        "holds another. tenant_column is given per policy: the one column it "
+        "compares with the session. other_tenant_columns are columns of the "
+        "table that may hold a tenant too and that the proof says nothing "
+        "about. No mode checks what an unauthenticated session can write, or "
+        "what a signed-in one writes through a view or a function."
     ),
     "escalation": (
         "Lists ways found past a table's policies: a low-trust role that is a "
         "member of the table's owner, where RLS is not FORCE'd and the owner "
         "is neither a superuser nor BYPASSRLS; or a SECURITY DEFINER function "
         "one of anonymous_roles can call. leak: the path exposes rows. "
-        "isolated: the path exposes nothing more than a direct read does — "
-        "NOT that the table is isolated; see the other modes. An empty list "
-        "means only that no path of these two kinds was found in the scanned "
-        "schemas."
+        "isolated: not counted as a further leak, because the policies it "
+        "gets past already admit every row — NOT that the table is isolated, "
+        "nor that the role gains nothing. An empty list means only that no "
+        "path of these two kinds was found in the scanned schemas."
     ),
     "reachability": (
         "Lists tables one of anonymous_roles can reach through a view that "
@@ -75,12 +80,17 @@ LIMITS: tuple[str, ...] = (
     "Describes the scanned schemas as they were at generated_at. Any later "
     "change to a policy, grant, role, function or setting is not covered.",
     "unverified means pgrls makes no claim: neither safe nor unsafe.",
-    "No proof covers a table listed in rls_disabled_tables. Nothing in a "
-    "schema listed in scope.schemas_not_scanned was looked at, including "
-    "views and functions there that expose a scanned table.",
+    "No proof covers a table listed in rls_disabled_tables, or anything in "
+    "foreign_tables or materialized_views, which row-level security cannot "
+    "protect. Nothing in a schema listed in scope.schemas_not_scanned was "
+    "looked at, including views and functions there that expose a scanned "
+    "table. System schemas (pg_*, information_schema) are not scanned or "
+    "listed.",
     "An unauthenticated session is taken to run as one of the anonymous_roles "
     "each proof lists. If your API uses another role for it, the anon, "
     "escalation and reachability verdicts do not describe that session.",
+    "No proof covers what an unauthenticated session can write. The write "
+    "proof is about sessions that carry a tenant's identity.",
     "Sessions are assumed to reach Postgres through an application or API "
     "that sets their identity. A client that can run SQL of its own can set "
     "the settings a policy reads and claim any tenant.",
@@ -92,8 +102,16 @@ LIMITS: tuple[str, ...] = (
     "FORCE off.",
     "A query on a partitioned or inheritance parent is governed by the "
     "parent's policies, not the child's.",
-    "TRUNCATE, materialized view contents, replication, backups, and what a "
-    "unique or foreign-key error reveals are not covered by the proofs.",
+    "Row-level security does not apply to TRUNCATE, to rows a foreign key's "
+    "CASCADE, SET NULL or SET DEFAULT action changes, to replication or to "
+    "backups, and a unique or foreign-key error can reveal that a hidden row "
+    "exists. The proofs cover none of these.",
+    "posture describes settings, not isolation. protected means only that RLS "
+    "is on, FORCE'd and has a permissive policy, whatever that policy admits; "
+    "covered-by-parent is a partition with RLS off, whose own rows a query "
+    "naming it reads unfiltered.",
+    "schema_sha256 identifies the recorded schema. It does not cover every "
+    "function a policy calls: one can change without changing the hash.",
     "anon, cross-tenant and write read the policies, not the table's grants, "
     "so a leak may be on a table the session has no privilege on.",
     "A rule with status pass reported nothing under the options shown. It is "
@@ -126,6 +144,43 @@ def _assumptions(
         return {"tenant_columns": sorted(tenant_columns)}
     # `verify` reads an empty set as the default one.
     return {"anonymous_roles": sorted(anonymous_roles[mode] or {"anon", "PUBLIC"})}
+
+
+def _proof_record(
+    v: Verification,
+    schema: Schema,
+    auth_functions: set[str] | frozenset[str],
+    anonymous_roles: dict[Mode, set[str] | None],
+    tenant_columns: set[str] | frozenset[str],
+) -> dict[str, Any]:
+    """`pgrls verify --format json` for one mode, plus what it holds for."""
+    record: dict[str, Any] = {
+        "claim": CLAIMS[v.mode],
+        **_assumptions(v.mode, anonymous_roles, tenant_columns),
+        **json.loads(render_verify_json(v)),
+    }
+    if v.mode not in ("cross-tenant", "write"):
+        return record
+    # "isolated" is about the one column each policy compares with the
+    # session; a table scoped by user_id may still accept any tenant_id.
+    tables = {t.qualified_name: t for t in schema.tables}
+    for entry in record["tables"]:
+        table = tables[entry["table"]]
+        policies = {p.name: p for p in table.policies}
+        for proof in entry["policies"]:
+            if proof["verdict"] == "unverified":
+                continue
+            pair = cross_tenant_session_identity(
+                checked_ast(policies[proof["policy"]], v.mode), set(auth_functions)
+            )
+            if pair is None:
+                continue
+            column = pair[0].rsplit(".", 1)[-1]
+            proof["tenant_column"] = column
+            proof["other_tenant_columns"] = sorted(
+                c for c in table.columns if c.lower() in tenant_columns and c != column
+            )
+    return record
 
 
 def _rule_record(rule: Rule, config: Config, found: list[Violation]) -> dict[str, Any]:
@@ -198,12 +253,12 @@ def build_attestation(
         "rls_disabled_tables": sorted(
             t.qualified_name for t in schema.tables if not t.rls_enabled
         ),
+        "foreign_tables": sorted(f"{t.schema}.{t.name}" for t in schema.foreign_tables),
+        "materialized_views": sorted(
+            f"{v.schema}.{v.name}" for v in schema.views if v.is_materialized
+        ),
         "proofs": [
-            {
-                "claim": CLAIMS[v.mode],
-                **_assumptions(v.mode, anonymous_roles, tenant_columns),
-                **json.loads(render_verify_json(v)),
-            }
+            _proof_record(v, schema, auth_functions, anonymous_roles, tenant_columns)
             for v in verifications
         ],
         "posture": json.loads(render_report_json(build_report(schema))),
@@ -225,7 +280,7 @@ def summary_line(attestation: dict[str, Any]) -> str:
 
     leaks = sum(p["summary"]["leak"] for p in attestation["proofs"])
     unverified = sum(p["summary"]["unverified"] for p in attestation["proofs"])
-    off = len(attestation["rls_disabled_tables"])
+    off = len(attestation["rls_disabled_tables"]) + len(attestation["foreign_tables"])
     findings = sum(len(r.get("findings", [])) for r in attestation["rules"])
     unseen = len(attestation["scope"]["schemas_not_scanned"])
     return (

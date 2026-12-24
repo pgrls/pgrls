@@ -1174,6 +1174,7 @@ def _connect_introspect_ctx(
     database_url: str | None,
     schemas_csv: str | None,
     fail_on: str | None = None,
+    isolation: psycopg.IsolationLevel | None = None,
 ) -> Iterator[tuple[Config, psycopg.Connection[Any], Schema]]:
     """Like `_connect_and_introspect`, but keeps the connection open.
 
@@ -1184,7 +1185,8 @@ def _connect_introspect_ctx(
     rollback-on-exception semantics still apply. The psycopg / value
     error rewrapping matches the read-only variant; errors raised by the
     caller's `with` body (e.g. a fixer's `TypeError`, or a `ToolError`)
-    propagate unchanged.
+    propagate unchanged. `isolation` sets the transaction's isolation level
+    (REPEATABLE READ reads one state of the catalogs throughout).
     """
     effective = _load_effective_config(
         config_path=config_path,
@@ -1195,6 +1197,7 @@ def _connect_introspect_ctx(
     assert effective.database_url is not None  # guaranteed above
     try:
         with psycopg.connect(effective.database_url) as conn:
+            conn.isolation_level = isolation
             schema = introspect(conn, schemas=effective.schemas)
             yield effective, conn, schema
     except psycopg.Error as exc:
@@ -4215,12 +4218,13 @@ def attest(
     from pgrls.rules.sec021 import AXIS_IDENTITY_COLUMNS  # noqa: PLC0415
 
     auth = set(DEFAULT_AUTH_FUNCTIONS) | {a.strip() for a in auth_functions if a.strip()}
+    generated_at = datetime.now(timezone.utc)
     with _connect_introspect_ctx(
         config_path=config_path,
         database_url=database_url,
         schemas_csv=schemas,
+        isolation=psycopg.IsolationLevel.REPEATABLE_READ,
     ) as (config, conn, schema):
-        generated_at = datetime.now(timezone.utc)
         row = conn.execute(
             "SELECT pg_catalog.current_database(), "
             "pg_catalog.current_setting('server_version'), "

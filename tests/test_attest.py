@@ -90,6 +90,10 @@ def test_attest_matches_verify(pg_url, apply_sql) -> None:
         result = CliRunner().invoke(main, [
             "verify", "--database-url", pg_url, "--mode", proof["mode"], "--format", "json"])
         verify = json.loads(result.stdout)
+        for table in proof["tables"]:
+            for policy in table["policies"]:
+                policy.pop("tenant_column", None)
+                policy.pop("other_tenant_columns", None)
         assert proof["tables"] == verify["tables"], proof["mode"]
         assert proof["summary"] == verify["summary"], proof["mode"]
 
@@ -298,3 +302,67 @@ def test_attest_refuses_to_write_invalid_json(pg_url, apply_sql, tmp_path) -> No
     result = _attest(pg_url, "--config", str(config))
     assert result.exit_code == 2, result.output
     assert "NaN" not in result.stdout
+
+
+def test_attest_names_the_column_each_tenant_proof_is_about(pg_url, apply_sql) -> None:
+    # Scoped by user_id: a row stamped with another tenant's tenant_id is
+    # accepted, so "isolated" must not read as covering tenant_id.
+    apply_sql(_SCHEMA + """
+        CREATE TABLE public.docs (id int, tenant_id uuid, user_id uuid);
+        ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE public.docs FORCE ROW LEVEL SECURITY;
+        CREATE POLICY p ON public.docs USING (user_id = (SELECT auth.uid()));
+        CREATE POLICY q ON public.docs FOR SELECT USING (id = 1);
+    """)
+    proofs = {p["mode"]: p for p in _evidence(pg_url)["proofs"]}
+    for mode in ("cross-tenant", "write"):
+        policies = {
+            (t["table"], p["policy"]): p
+            for t in proofs[mode]["tables"] for p in t["policies"]
+        }
+        docs = policies["public.docs", "p"]
+        assert docs["verdict"] == "isolated"
+        assert docs["tenant_column"] == "user_id"
+        assert docs["other_tenant_columns"] == ["tenant_id"]
+        good = policies["public.good", "p"]
+        assert (good["tenant_column"], good["other_tenant_columns"]) == ("tenant_id", [])
+    # No claim, so no column.
+    assert "tenant_column" not in next(
+        p for t in proofs["cross-tenant"]["tables"] for p in t["policies"]
+        if p["policy"] == "q")
+    assert all(
+        "tenant_column" not in p for t in proofs["anon"]["tables"] for p in t["policies"])
+
+
+def test_attest_reads_one_state_of_the_database(pg_url, apply_sql, monkeypatch) -> None:
+    # A migration committing part-way must not leave a mix of before and after.
+    import pgrls.cli as cli
+    apply_sql(_SCHEMA)
+    seen = []
+    real = cli.introspect
+
+    def introspect(conn, **kwargs):
+        seen.append(conn.execute("SHOW transaction_isolation").fetchone()[0])
+        return real(conn, **kwargs)
+
+    monkeypatch.setattr(cli, "introspect", introspect)
+    _evidence(pg_url)
+    assert seen == ["repeatable read"]
+
+
+def test_attest_names_the_relations_rls_cannot_protect(pg_url, apply_sql) -> None:
+    apply_sql(_SCHEMA + """
+        CREATE EXTENSION IF NOT EXISTS file_fdw;
+        CREATE SERVER attest_files FOREIGN DATA WRAPPER file_fdw;
+        CREATE FOREIGN TABLE public.customers (id int) SERVER attest_files
+            OPTIONS (filename '/dev/null');
+        CREATE MATERIALIZED VIEW public.totals AS SELECT count(*) AS n FROM public.good;
+    """)
+    try:
+        result = _attest(pg_url)
+        evidence = json.loads(result.stdout)
+        assert evidence["foreign_tables"] == ["public.customers"]
+        assert evidence["materialized_views"] == ["public.totals"]
+        assert "2 tables without RLS" in result.stderr  # public.plain too
+    finally:
+        apply_sql("DROP EXTENSION file_fdw CASCADE")
