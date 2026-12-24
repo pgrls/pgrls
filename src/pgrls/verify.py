@@ -419,7 +419,12 @@ class LeakDelta:
         }
 
 
-def diff_verifications(base: Verification, head: Verification) -> LeakDelta:
+def diff_verifications(
+    base: Verification,
+    head: Verification,
+    *,
+    base_policies: Verification | None = None,
+) -> LeakDelta:
     """Classify a head Verification against a base one (same threat model).
 
     A *new* leak is a proven ``leak`` in head whose table was proven ``isolated``
@@ -430,6 +435,10 @@ def diff_verifications(base: Verification, head: Verification) -> LeakDelta:
     head is NOT counted as fixed — it may still leak, we just can no longer prove
     it (the symmetric counterpart of never crediting an unprovable base with a
     new leak).
+
+    ``base_policies`` is the base verified without the owner-reach gate. That
+    gate withholds a proof because of who may be connected, not because of the
+    policies, so it must not make a leak the policies gained look pre-existing.
     """
     # `reachability` emits one verdict per (view, table) DOOR, so keying on
     # the table name alone kept only the last door — and a change that closed
@@ -441,6 +450,8 @@ def diff_verifications(base: Verification, head: Verification) -> LeakDelta:
         return (t.qualified_name,)
 
     base_by = {key(base, t): t for t in base.tables}
+    graded = base if base_policies is None else base_policies
+    graded_by = {key(graded, t): t for t in graded.tables}
     head_by = {key(head, t): t for t in head.tables}
     new_leaks: list[TableVerdict] = []
     preexisting: list[TableVerdict] = []
@@ -448,7 +459,8 @@ def diff_verifications(base: Verification, head: Verification) -> LeakDelta:
     for t in head.tables:
         b = base_by.get(key(head, t))
         if t.verdict == "leak":
-            if b is None or b.verdict == "isolated":
+            g = graded_by.get(key(head, t))
+            if g is None or g.verdict == "isolated":
                 new_leaks.append(t)
             else:  # base leaked or was unverifiable → not caused by this change
                 preexisting.append(t)

@@ -4879,7 +4879,14 @@ def verify(
                     err=True,
                 )
         base_verification = build_verification(base_schema, auth_functions=auth, mode=mode, anon_roles=anon_roles, identity_columns=identity_columns)  # type: ignore[arg-type]
-        delta = diff_verifications(base_verification, verification)
+        base_policies = (
+            build_verification(base_schema, auth_functions=auth, mode=mode, anon_roles=anon_roles, identity_columns=identity_columns, _skip_owner_reach_gate=True)  # type: ignore[arg-type]
+            if mode in ("cross-tenant", "write")
+            else None
+        )
+        delta = diff_verifications(
+            base_verification, verification, base_policies=base_policies
+        )
         if output_format == "sarif":
             # The gate is "no NEW leak", so introduced leaks become SARIF error
             # results (pre-existing leaks are the baseline, not this change's

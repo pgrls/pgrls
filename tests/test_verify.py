@@ -4654,3 +4654,39 @@ def test_owner_reach_withholds_a_proof_but_keeps_a_leak(mode) -> None:
         expected = "unverified" if members else "isolated"
         assert _verdict(v, "public.tight") == expected
         assert _verdict(v, "public.denied") == expected
+
+
+@requires_z3
+@pytest.mark.parametrize("mode", ["cross-tenant", "write"])
+def test_against_reports_a_leak_as_new_when_the_owner_was_already_reachable(
+    mode, tmp_path, monkeypatch
+) -> None:
+    # The membership is in base and head alike; only the policy changed.
+    import pgrls.cli as cli
+    from pgrls.attest import snapshot_text
+    from pgrls.config import Config
+
+    def schema(sql: str) -> Schema:
+        return Schema(
+            tables=(_owned("docs", "app_owner", policies=(_policy(sql),)),),
+            owner_reachable_members=_reach(("lowtrust", ("app_owner",))),
+        )
+
+    tight = schema("tenant_id = auth.uid()")
+    leaky = schema("tenant_id = auth.uid() OR is_public")
+    base = tmp_path / "base.json"
+    base.write_text(snapshot_text(tight.to_snapshot()))
+    for head, code, new in ((leaky, 1, ["public.docs"]), (tight, 0, [])):
+        monkeypatch.setattr(
+            cli, "_connect_and_introspect", lambda head=head, **_: (Config(), head)
+        )
+        result = CliRunner().invoke(
+            main,
+            ["verify", "--mode", mode, "--against", str(base), "--format", "json",
+             "--strict"],
+        )
+        assert result.exit_code == code, result.output
+        delta = json.loads(result.stdout)
+        assert [t["table"] for t in delta["new_leaks"]] == new
+        assert delta["preexisting_leaks"] == []
+        assert delta["new_unverified"] == []  # withheld in the base too

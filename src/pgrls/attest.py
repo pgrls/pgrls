@@ -34,7 +34,7 @@ FORMAT = "pgrls-attestation"
 FORMAT_VERSION = 1
 
 _PER_POLICY = (
-    "tenant_column is the one column that policy compares with the session. A "
+    "tenant_column is the one column that policy's proof is about. A "
     "table lets through whatever any one of its policies does, so it is "
     "isolated by a column only if every policy listed for it names that "
     "column. other_tenant_columns are the table's other columns whose names "
@@ -50,16 +50,17 @@ CLAIMS: dict[Mode, str] = {
         "view or a function are the reachability and escalation modes."
     ),
     "cross-tenant": (
-        "Each policy's isolated: the policy admits, to a session that carries "
-        "one tenant's identity, no row whose tenant_column holds another. "
+        "Each policy's isolated: the policy, with the table's restrictive "
+        "policies, admits to a session that carries one tenant's identity no "
+        "row whose tenant_column holds another. "
         + _PER_POLICY
         + "What a signed-in session reads through a view or a function is "
         "checked by no mode."
     ),
     "write": (
-        "Each policy's isolated: the policy lets a session that carries one "
-        "tenant's identity insert, update or delete no row whose "
-        "tenant_column holds another. "
+        "Each policy's isolated: the policy, with the table's restrictive "
+        "policies, lets a session that carries one tenant's identity insert, "
+        "update or delete no row whose tenant_column holds another. "
         + _PER_POLICY
         + "No mode checks what an unauthenticated session can write, or what a "
         "signed-in one writes through a view or a function."

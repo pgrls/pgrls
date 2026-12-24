@@ -595,7 +595,9 @@ pre-existing. So a pre-v27 escalation baseline is instead read optimistically
 (functions set no parameter) with a stderr warning; regenerate it with
 `pgrls snapshot` for a precise gate. A `BASE` table that was
 `UNVERIFIED` is **never** counted as newly-leaking — soundness: a leak is only
-attributed to the change when the base *proved* isolation. `--against` honors
+attributed to the change when the base *proved* isolation. One exception: a
+base table that is `UNVERIFIED` only because a role can act as its owner is
+graded by what its policies prove. `--against` honors
 every `--mode`, but is rejected with `--probe` and with `--emit-repro` (a
 baseline has no live database to probe and no schema to reproduce against —
 run those separately); `--format text`/`json` also list the leaks the change
