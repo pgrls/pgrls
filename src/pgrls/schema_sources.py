@@ -34,7 +34,7 @@ import json
 import re
 from dataclasses import replace
 from collections.abc import Set as AbstractSet
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pglast
 import pglast.parser
@@ -1428,8 +1428,7 @@ class _Resolver:
             # The connecting role (None), unless SET SESSION AUTHORIZATION
             # named another: a setting gives a session its role, never its
             # session user.
-            role = self._get("auth")
-            return role
+            return cast("str | None", self._get("auth"))
         else:
             role = getattr(spec, "rolename", None)
         if role is None and self.inherited_role:
