@@ -3755,3 +3755,60 @@ def test_session_user_under_a_role_setting_is_the_connecting_role(tmp_path):
                      "REVOKE USAGE ON SCHEMA s1 FROM SESSION_USER;\nSET ROLE alice;\n" + _T1_IN_S1})
     assert res.exit_code == 0, res.output
     assert ("s1", "t1") in _tables(snap)
+
+
+@pytest.mark.parametrize("files", [
+    {"000_a.sql": "ALTER DEFAULT PRIVILEGES FOR ROLE dave REVOKE USAGE ON SCHEMAS FROM dave;\n"
+                  "ALTER ROLE dave RENAME TO dave2;\nCREATE SCHEMA s1 AUTHORIZATION dave2;\n"
+                  "SET ROLE dave2;\n" + _T1_IN_S1},
+    {"000_a.sql": "SET ROLE dave;\nALTER DEFAULT PRIVILEGES REVOKE USAGE ON SCHEMAS FROM CURRENT_USER;\n"
+                  "RESET ROLE;\nALTER ROLE dave RENAME TO dave2;\nSET ROLE dave2;\nCREATE SCHEMA s1;\n"
+                  + _T1_IN_S1},
+    {"000_a.sql": "ALTER DEFAULT PRIVILEGES FOR ROLE dave REVOKE USAGE ON SCHEMAS FROM dave;\n"
+                  "ALTER ROLE dave RENAME TO dave2;\nCREATE ROLE dave;\n"
+                  "CREATE SCHEMA s1 AUTHORIZATION dave2;\nSET ROLE dave2;\n" + _T1_IN_S1},
+    {"000_a.sql": "ALTER DEFAULT PRIVILEGES FOR ROLE dave REVOKE USAGE ON SCHEMAS FROM dave;\n",
+     "001_b.sql": "ALTER ROLE dave RENAME TO dave2;\n",
+     "002_c.sql": "CREATE SCHEMA s1 AUTHORIZATION dave2;\nSET ROLE dave2;\n" + _T1_IN_S1},
+])
+def test_a_default_follows_its_role_through_a_rename(tmp_path, files):
+    res, snap = _migrations_snapshot(tmp_path, files)
+    assert res.exit_code != 0 or ("public", "t1") in _tables(snap)
+
+
+@pytest.mark.parametrize("sql", [
+    # Back to the built-in ACL.
+    _ADP + "REVOKE USAGE ON SCHEMAS FROM alice;\n" + _ADP + "GRANT USAGE ON SCHEMAS TO alice;\n"
+    + _ALICE_S1,
+    # DROP OWNED drops the role's defaults, and its entries in others'.
+    _ADP + "REVOKE USAGE ON SCHEMAS FROM alice;\nDROP OWNED BY alice;\n" + _ALICE_S1,
+    _ADP + "REVOKE ALL ON SCHEMAS FROM alice;\n" + _ADP + "GRANT USAGE ON SCHEMAS TO bob;\n"
+    "DROP OWNED BY bob;\n" + _ALICE_S1,
+    # An empty ACL, which Postgres creates a schema under as under none.
+    _ADP + "REVOKE USAGE, CREATE ON SCHEMAS FROM alice;\n" + _ALICE_S1,
+    _ADP + "REVOKE ALL ON SCHEMAS FROM alice;\n" + _ADP + "GRANT USAGE ON SCHEMAS TO bob;\n"
+    + _ADP + "REVOKE USAGE ON SCHEMAS FROM bob;\n" + _ALICE_S1,
+    # Another role's default is not alice's.
+    "ALTER DEFAULT PRIVILEGES FOR ROLE bob GRANT USAGE ON SCHEMAS TO carol;\n"
+    + _ADP + "REVOKE ALL ON SCHEMAS FROM alice;\n" + _ALICE_S1,
+    # PUBLIC's USAGE is alice's too.
+    _ADP + "GRANT USAGE ON SCHEMAS TO PUBLIC;\n" + _ADP + "REVOKE USAGE ON SCHEMAS FROM alice;\n"
+    + _ALICE_S1,
+])
+def test_a_default_acl_that_leaves_the_owner_usage(tmp_path, sql):
+    res, snap = _migrations_snapshot(tmp_path, {"000_a.sql": sql})
+    assert res.exit_code == 0, res.output
+    assert ("s1", "t1") in _tables(snap)
+
+
+@pytest.mark.parametrize("sql", [
+    "CREATE SCHEMA s1;\nGRANT USAGE, CREATE ON SCHEMA s1 TO carol;\n"
+    "REASSIGN OWNED BY carol TO bob;\nSET ROLE carol;\n" + _T1_IN_S1,
+    "CREATE SCHEMA s1;\nGRANT USAGE, CREATE ON SCHEMA s1 TO carol;\nCREATE SCHEMA s2 AUTHORIZATION carol;\n"
+    "REASSIGN OWNED BY carol TO bob;\nSET ROLE carol;\n" + _T1_IN_S1,
+])
+def test_a_reassign_keeps_a_grant_on_the_connecting_roles_schema(tmp_path, sql):
+    # The connecting role is no named one: its schema stays its own.
+    res, snap = _migrations_snapshot(tmp_path, {"000_a.sql": sql})
+    assert res.exit_code == 0, res.output
+    assert ("s1", "t1") in _tables(snap)

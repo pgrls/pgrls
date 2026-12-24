@@ -969,9 +969,7 @@ def _model_statements(statements: Any, *, after: Any) -> list[_Stmt]:
                     else resolver.role_of(None))
                 created_by = resolver.owners[schema]
                 key = created_by if created_by is not None else _CONNECTING_ROLE
-                if any((role == key or _unnamed(role) or _unnamed(key))
-                       and (kind == "usage" or resolver.schema_default_granted)
-                       for role, kind in resolver.schema_default_revoked):
+                if resolver.default_takes_usage(key):
                     # A default took the owner's USAGE (`{alice=C/alice}`).
                     resolver.revoked.add((schema, key))
             resolver.schemas.add(schema)
@@ -1185,6 +1183,12 @@ def _sets_for_next_session(stmt: Any) -> tuple[bool, bool]:
     return name == "search_path", name == "role"
 
 
+def _role_key(role: str | None) -> str:
+    """A role as `revoked` and the default ACLs key it: the connecting
+    role (None) as `_CONNECTING_ROLE`, None being PUBLIC's key there."""
+    return role if role is not None else _CONNECTING_ROLE
+
+
 class _Resolver:
     """The session state that decides where a relation name resolves, as the
     statements run in order."""
@@ -1206,11 +1210,13 @@ class _Resolver:
         self.owners: dict[str, str | None] = {}
         self.unsure: set[str] = set()
         self.dropped_owned = False
-        # The roles whose own USAGE on the schemas they create later an ALTER
-        # DEFAULT PRIVILEGES revoked (`usage`, or `all`: see
-        # `default_privileges`), and whether one has granted on schemas.
-        self.schema_default_revoked: set[tuple[str, str]] = set()
-        self.schema_default_granted = False
+        # Per role an ALTER DEFAULT PRIVILEGES … ON SCHEMAS is for, the ACL
+        # it gives the schemas that role creates later: grantee (None:
+        # PUBLIC) → privileges; none, the built-in one (the owner's USAGE and
+        # CREATE). And the roles whose entry a role pgrls cannot name may
+        # have changed (see `default_privileges`).
+        self.schema_defaults: dict[str, dict[str | None, frozenset[str]]] = {}
+        self.schema_defaults_unsure: set[str] = set()
         # `GRANT USAGE ON SCHEMA s TO r` (r None: PUBLIC), and the schemas
         # whose USAGE for PUBLIC the SQL revoked.
         self.usage: set[tuple[str, str | None]] = set()
@@ -1438,34 +1444,55 @@ class _Resolver:
         return role
 
     def default_privileges(self, stmt: Any) -> None:
-        """Follow an `ALTER DEFAULT PRIVILEGES … ON SCHEMAS`: a default is
-        for the schemas the roles it names (or the one running it) own, and
-        only a revoke from that owner takes away the owner's own USAGE."""
+        """Follow an `ALTER DEFAULT PRIVILEGES … ON SCHEMAS`: it changes the
+        default ACL of the roles it names (or of the one running it), the
+        ACL each schema they create later starts with."""
         action = stmt.action
-        if action.is_grant:
-            self.schema_default_granted = True
-            return
-        if action.grant_option:
+        if not action.is_grant and action.grant_option:
             return  # GRANT OPTION FOR only
-        if action.privileges and not any(
-                getattr(p, "priv_name", None) == "usage" for p in action.privileges):
+        privileges = frozenset(
+            {"usage", "create"} if not action.privileges
+            else {p.priv_name for p in action.privileges} & {"usage", "create"})
+        if not privileges:
             return
-        # REVOKE ALL takes the owner's USAGE only beside a granting default:
-        # alone it leaves the empty ACL, which Postgres reads as none at all.
-        kind = "usage" if action.privileges else "all"
         specs = [r for o in stmt.options or () if o.defname == "roles" for r in o.arg or ()]
+        targets = ({_role_key(self.role_of(r)) for r in specs} if specs
+                   else {_role_key(self.running())})
+        grantees = [None if g.roletype == RoleSpecType.ROLESPEC_PUBLIC
+                    else _role_key(self.role_of(g)) for g in action.grantees or ()]
+        for target in targets:
+            acl = dict(self.schema_defaults.get(target, {target: frozenset({"usage", "create"})}))
+            for grantee in grantees:
+                if (not action.is_grant and grantee != target
+                        and (_unnamed(target) or _unnamed(grantee))):
+                    # It may take the target's own USAGE, under another name.
+                    self.schema_defaults_unsure.add(target)
+                held = acl.get(grantee, frozenset())
+                acl[grantee] = held | privileges if action.is_grant else held - privileges
+                if not acl[grantee]:
+                    del acl[grantee]
+            self._set_schema_default(target, acl)
 
-        def key(role: str | None) -> str:
-            return role if role is not None else _CONNECTING_ROLE
+    def _set_schema_default(self, target: str, acl: dict[str | None, frozenset[str]]) -> None:
+        # The built-in ACL is no entry; an empty one is kept (a later grant
+        # starts from it) though Postgres creates a schema under it as under
+        # none.
+        if acl == {target: frozenset({"usage", "create"})}:
+            self.schema_defaults.pop(target, None)
+        else:
+            self.schema_defaults[target] = acl
 
-        targets = {key(self.role_of(r)) for r in specs} if specs else {key(self.running())}
-        for grantee in action.grantees or ():
-            if grantee.roletype == RoleSpecType.ROLESPEC_PUBLIC:
-                continue
-            who = key(self.role_of(grantee))
-            self.schema_default_revoked |= {
-                (target, kind) for target in targets
-                if who == target or _unnamed(who) or _unnamed(target)}
+    def default_takes_usage(self, owner: str) -> bool:
+        """Whether a default ACL may leave a schema `owner` creates now with
+        no USAGE for its owner."""
+        for target, acl in self.schema_defaults.items():
+            if target == owner:
+                if acl and "usage" not in acl.get(owner, frozenset()) | acl.get(None, frozenset()):
+                    return True
+            elif _unnamed(target) or _unnamed(owner):
+                return True  # an entry for a role that may be the owner
+        return any(target == owner or _unnamed(target) or _unnamed(owner)
+                   for target in self.schema_defaults_unsure)
 
     def exists(self, schema: str) -> bool:
         if schema in self.unsure or (
@@ -1751,13 +1778,15 @@ class _Resolver:
             for schema, owner in list(self.owners.items()):
                 if owner in from_roles and owner != _SOME_ROLE:
                     self._transfer(schema, to_role)
-                elif _may_be(owner, from_roles):
+                elif _unnamed(owner) or any(_unnamed(r) for r in from_roles):
+                    # (The connecting role is no named one.)
                     self.owners[schema] = _SOME_ROLE
                     # A USAGE granted to its owner (merged into the owner
                     # entry) may have passed on with it.
                     self.usage = {(s, r) for s, r in self.usage if not (
                         s == schema and r is not None
-                        and (r in from_roles or r == owner or _unnamed(r)))}
+                        and ((_unnamed(owner) and r in from_roles) or r == owner
+                             or _unnamed(r)))}
         elif (isinstance(stmt, _pgast.RenameStmt)
               and stmt.renameType == ObjectType.OBJECT_ROLE and stmt.newname):
             for schema, owner in list(self.owners.items()):
@@ -1767,6 +1796,12 @@ class _Resolver:
             self.usage = {(s, rename.get(r, r) if r is not None else None) for s, r in self.usage}
             self.revoked = {(s, rename.get(r, r) if r is not None else None)
                             for s, r in self.revoked}
+            # Default privileges are kept by role, and follow it.
+            self.schema_defaults = {
+                rename.get(t, t): {(rename.get(g, g) if g is not None else None): p
+                                   for g, p in acl.items()}
+                for t, acl in self.schema_defaults.items()}
+            self.schema_defaults_unsure = {rename.get(t, t) for t in self.schema_defaults_unsure}
         elif isinstance(stmt, _pgast.DropOwnedStmt):
             # It drops the schemas the roles own; one whose owner may be
             # among them is then unsure, and so is any schema the SQL gave
@@ -1787,6 +1822,16 @@ class _Resolver:
             # It also revokes what was granted to them.
             self.usage = {u for u in self.usage
                           if not (u[1] in roles or (u[1] is not None and _may_be(u[1], roles)))}
+            # And drops their default ACLs, and their entries in others'
+            # (a role it may be is left as it was: a default kept refuses).
+            keys = {_role_key(r) for r in roles}
+            for target in list(self.schema_defaults):
+                if target in keys:
+                    del self.schema_defaults[target]
+                    self.schema_defaults_unsure.discard(target)
+                else:
+                    self._set_schema_default(target, {
+                        g: p for g, p in self.schema_defaults[target].items() if g not in keys})
         elif (isinstance(stmt, _pgast.AlterObjectSchemaStmt) and stmt.relation is not None
               and stmt.newschema):
             # A view, sequence, matview or foreign table moves (a table's
