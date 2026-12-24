@@ -366,3 +366,79 @@ def test_attest_names_the_relations_rls_cannot_protect(pg_url, apply_sql) -> Non
         assert "2 tables without RLS" in result.stderr  # public.plain too
     finally:
         apply_sql("DROP EXTENSION file_fdw CASCADE")
+
+
+def _policies(evidence: dict, mode: str, table: str) -> dict[str, dict]:
+    (proof,) = [p for p in evidence["proofs"] if p["mode"] == mode]
+    return {p["policy"]: p for t in proof["tables"] if t["table"] == table
+            for p in t["policies"]}
+
+
+def test_attest_other_tenant_columns_are_found_by_any_spelling(
+    pg_url, apply_sql, tmp_path
+) -> None:
+    # A config that narrows the prover's columns must not hide the rest.
+    apply_sql("""
+        CREATE TABLE public.docs (id int, "tenantId" text, org_id text, user_id text);
+        ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE public.docs FORCE ROW LEVEL SECURITY;
+        CREATE POLICY p ON public.docs USING (user_id = current_setting('app.u', true));
+    """)
+    config = tmp_path / "pgrls.toml"
+    config.write_text('[lint.rules.SEC021]\nidentity_columns = ["user_id"]\n')
+    policy = _policies(
+        _evidence(pg_url, "--config", str(config)), "cross-tenant", "public.docs")["p"]
+    assert policy["tenant_column"] == "user_id"
+    assert policy["other_tenant_columns"] == ["org_id", "tenantId"]
+
+
+def test_attest_names_a_dotted_column_in_full(pg_url, apply_sql) -> None:
+    apply_sql("""
+        CREATE TABLE public.docs (id int, "x.tenant_id" text, tenant_id text);
+        ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE public.docs FORCE ROW LEVEL SECURITY;
+        CREATE POLICY p ON public.docs
+            USING ("x.tenant_id" = current_setting('app.t', true));
+    """)
+    policy = _policies(_evidence(pg_url), "cross-tenant", "public.docs")["p"]
+    assert policy["tenant_column"] == "x.tenant_id"
+    assert policy["other_tenant_columns"] == ["tenant_id"]
+
+
+def test_attest_tells_two_tables_with_one_dotted_name_apart(pg_url, apply_sql) -> None:
+    # a."b.c" and "a.b".c both print as `a.b.c`.
+    apply_sql("""
+        CREATE SCHEMA a; CREATE SCHEMA "a.b";
+        CREATE TABLE a."b.c" (id int, tenant_id text);
+        CREATE TABLE "a.b".c (id int, user_id text);
+        ALTER TABLE a."b.c" ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE a."b.c" FORCE ROW LEVEL SECURITY;
+        ALTER TABLE "a.b".c ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE "a.b".c FORCE ROW LEVEL SECURITY;
+        CREATE POLICY p1 ON a."b.c" USING (tenant_id = current_setting('app.t', true));
+        CREATE POLICY p2 ON "a.b".c USING (user_id = current_setting('app.u', true));
+    """)
+    policies = _policies(_evidence(pg_url, "--schemas", "a,a.b"), "cross-tenant", "a.b.c")
+    assert {n: p["tenant_column"] for n, p in policies.items()} == {
+        "p1": "tenant_id", "p2": "user_id"}
+
+
+def test_attest_says_a_table_is_as_open_as_its_loosest_policy(pg_url, apply_sql) -> None:
+    # Permissive policies are OR-ed: `by_user` lets another tenant's row past
+    # `by_tenant`, so the claim is per policy.
+    apply_sql("""
+        CREATE TABLE public.t (id int, tenant_id text NOT NULL, user_id text NOT NULL);
+        ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE public.t FORCE ROW LEVEL SECURITY;
+        CREATE POLICY by_tenant ON public.t FOR SELECT
+            USING (tenant_id = current_setting('app.tenant_id', true));
+        CREATE POLICY by_user ON public.t FOR SELECT
+            USING (user_id = current_setting('app.user_id', true));
+    """)
+    evidence = _evidence(pg_url)
+    policies = _policies(evidence, "cross-tenant", "public.t")
+    assert {n: p["tenant_column"] for n, p in policies.items()} == {
+        "by_tenant": "tenant_id", "by_user": "user_id"}
+    for proof in evidence["proofs"]:
+        if proof["mode"] in ("cross-tenant", "write"):
+            assert "only if every policy" in proof["claim"]

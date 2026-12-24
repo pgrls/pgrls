@@ -89,6 +89,7 @@ from pgrls.verify import (
     render_delta_json,
     render_delta_text,
 )
+from pgrls.rules.sec021 import AXIS_IDENTITY_COLUMNS
 from pgrls.verify import render as render_verify
 from pgrls.verify import render_sarif as render_verify_sarif
 from pgrls.probe import run_probe
@@ -1186,7 +1187,7 @@ def _connect_introspect_ctx(
     error rewrapping matches the read-only variant; errors raised by the
     caller's `with` body (e.g. a fixer's `TypeError`, or a `ToolError`)
     propagate unchanged. `isolation` sets the transaction's isolation level
-    (REPEATABLE READ reads one state of the catalogs throughout).
+    (REPEATABLE READ runs every query on one snapshot).
     """
     effective = _load_effective_config(
         config_path=config_path,
@@ -4209,14 +4210,12 @@ def attest(
     stays 0. Use `pgrls verify` and `pgrls lint` as the CI gates.
 
     `schema_sha256` is the hash of the file `pgrls snapshot -o` writes when run
-    the same way (same pgrls version, `--schemas` and connecting role) on an
-    unchanged schema, so `shasum -a 256` checks it. The file is not signed;
+    the same way (same pgrls version, `--schemas` and connecting role) with
+    the schema and the server's roles unchanged, so `shasum -a 256` checks it. The file is not signed;
     sign it with a tool such as `cosign sign-blob`. It names your tables,
     policies and any leak found, and copies rule options from the config, so
     treat it as confidential.
     """
-    from pgrls.rules.sec021 import AXIS_IDENTITY_COLUMNS  # noqa: PLC0415
-
     auth = set(DEFAULT_AUTH_FUNCTIONS) | {a.strip() for a in auth_functions if a.strip()}
     generated_at = datetime.now(timezone.utc)
     with _connect_introspect_ctx(

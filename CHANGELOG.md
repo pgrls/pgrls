@@ -15,7 +15,7 @@ breaking changes — they will be called out in this file.
   what pgrls checked on a live database and what it found: the time, the
   pgrls and Postgres versions, a SHA-256 of the schema, the verdicts of all
   five `pgrls verify` modes (each with what its verdicts claim, the
-  anonymous roles it assumed, and the column each tenant proof is about), the
+  anonymous roles it assumed, and the column each policy's tenant proof is about), the
   `pgrls report` posture, and every lint rule's outcome. Schemas not scanned,
   tables without RLS, disabled rules, configured exemptions and the proofs'
   assumptions are listed as well. `schema_sha256` is the hash of the file
@@ -26,6 +26,13 @@ breaking changes — they will be called out in this file.
 ### Changed
 - `pgrls snapshot -o` writes `\n` line endings on every platform, so the
   file's hash is the same everywhere.
+
+### Fixed
+- **`pgrls verify --mode cross-tenant` / `write` keep a proven leak when a
+  role can act as the table's owner.** A member of the owner role of a table
+  without `FORCE` made the whole table `UNVERIFIED`, even one whose policies
+  leak on their own, so granting that membership turned a failing gate green.
+  Only a proof is now withheld; a `LEAK` stays a `LEAK`.
 
 ## [0.58.0] - 2026-12-24
 

@@ -25,12 +25,22 @@ from pgrls.model import Schema
 from pgrls.report import build_report
 from pgrls.report import render_json as render_report_json
 from pgrls.rules import Rule
+from pgrls.rules.sec021 import AXIS_IDENTITY_COLUMNS
 from pgrls.verify import Mode, Verification, checked_ast
 from pgrls.verify import render_json as render_verify_json
 from pgrls.violations import Violation
 
 FORMAT = "pgrls-attestation"
 FORMAT_VERSION = 1
+
+_PER_POLICY = (
+    "tenant_column is the one column that policy compares with the session. A "
+    "table lets through whatever any one of its policies does, so it is "
+    "isolated by a column only if every policy listed for it names that "
+    "column. other_tenant_columns are the table's other columns whose names "
+    "suggest a tenant or a user, and the proof says nothing about them; the "
+    "list goes by name, so an empty one does not mean there is no other. "
+)
 
 # What each mode's verdicts claim, for a reader who does not know pgrls.
 CLAIMS: dict[Mode, str] = {
@@ -40,22 +50,19 @@ CLAIMS: dict[Mode, str] = {
         "view or a function are the reachability and escalation modes."
     ),
     "cross-tenant": (
-        "isolated: the table's own policies let no session that carries one "
-        "tenant's identity read a row whose tenant_column holds another. "
-        "tenant_column is given per policy: the one column it compares with "
-        "the session. other_tenant_columns are columns of the table that may "
-        "hold a tenant too and that the proof says nothing about. What a "
-        "signed-in session reads through a view or a function is checked by "
-        "no mode."
+        "Each policy's isolated: the policy admits, to a session that carries "
+        "one tenant's identity, no row whose tenant_column holds another. "
+        + _PER_POLICY
+        + "What a signed-in session reads through a view or a function is "
+        "checked by no mode."
     ),
     "write": (
-        "isolated: the table's own policies let no session that carries one "
-        "tenant's identity insert, update or delete a row whose tenant_column "
-        "holds another. tenant_column is given per policy: the one column it "
-        "compares with the session. other_tenant_columns are columns of the "
-        "table that may hold a tenant too and that the proof says nothing "
-        "about. No mode checks what an unauthenticated session can write, or "
-        "what a signed-in one writes through a view or a function."
+        "Each policy's isolated: the policy lets a session that carries one "
+        "tenant's identity insert, update or delete no row whose "
+        "tenant_column holds another. "
+        + _PER_POLICY
+        + "No mode checks what an unauthenticated session can write, or what a "
+        "signed-in one writes through a view or a function."
     ),
     "escalation": (
         "Lists ways found past a table's policies: a low-trust role that is a "
@@ -110,8 +117,9 @@ LIMITS: tuple[str, ...] = (
     "is on, FORCE'd and has a permissive policy, whatever that policy admits; "
     "covered-by-parent is a partition with RLS off, whose own rows a query "
     "naming it reads unfiltered.",
-    "schema_sha256 identifies the recorded schema. It does not cover every "
-    "function a policy calls: one can change without changing the hash.",
+    "schema_sha256 identifies the recorded schema, with the server's roles and "
+    "memberships. It does not cover every function a policy calls: one can "
+    "change without changing the hash.",
     "anon, cross-tenant and write read the policies, not the table's grants, "
     "so a leak may be on a table the session has no privilege on.",
     "A rule with status pass reported nothing under the options shown. It is "
@@ -146,6 +154,11 @@ def _assumptions(
     return {"anonymous_roles": sorted(anonymous_roles[mode] or {"anon", "PUBLIC"})}
 
 
+def _squash(column: str) -> str:
+    """`tenantId`, `Tenant_ID` and `tenant_id` alike."""
+    return column.replace("_", "").lower()
+
+
 def _proof_record(
     v: Verification,
     schema: Schema,
@@ -163,9 +176,13 @@ def _proof_record(
         return record
     # "isolated" is about the one column each policy compares with the
     # session; a table scoped by user_id may still accept any tenant_id.
-    tables = {t.qualified_name: t for t in schema.tables}
-    for entry in record["tables"]:
-        table = tables[entry["table"]]
+    known = {_squash(c) for c in AXIS_IDENTITY_COLUMNS | tenant_columns}
+    # Paired by position: `verify` gives each RLS table one verdict in this
+    # order, and two tables can print the same dotted name.
+    tables = sorted(
+        (t for t in schema.tables if t.rls_enabled), key=lambda t: t.qualified_name
+    )
+    for table, entry in zip(tables, record["tables"], strict=True):
         policies = {p.name: p for p in table.policies}
         for proof in entry["policies"]:
             if proof["verdict"] == "unverified":
@@ -175,10 +192,12 @@ def _proof_record(
             )
             if pair is None:
                 continue
-            column = pair[0].rsplit(".", 1)[-1]
+            column = pair[0]
+            if column not in table.columns:  # qualified: `docs.tenant_id`
+                column = column.rsplit(".", 1)[-1]
             proof["tenant_column"] = column
             proof["other_tenant_columns"] = sorted(
-                c for c in table.columns if c.lower() in tenant_columns and c != column
+                c for c in table.columns if _squash(c) in known and c != column
             )
     return record
 

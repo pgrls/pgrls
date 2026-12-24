@@ -4628,3 +4628,29 @@ def test_against_a_pre_v27_baseline_still_reports_a_new_escalation_leak() -> Non
     assert adjusted
     fixed_v = build_verification(fixed, mode="escalation")
     assert diff_verifications(fixed_v, head_v).new_leaks  # reported new
+
+
+@requires_z3
+@pytest.mark.parametrize("mode", ["cross-tenant", "write"])
+def test_owner_reach_withholds_a_proof_but_keeps_a_leak(mode) -> None:
+    # Granting the owner role to someone must not hide a leak the policies
+    # themselves have; only an `isolated` depends on who the caller is.
+    reach = _reach(("lowtrust", ("app_owner",)))
+    leaky = _policy("tenant_id = auth.uid() OR id IS NOT NULL OR id IS NULL")
+    tight = _policy("tenant_id = auth.uid()")
+    for members in ((), reach):
+        v = build_verification(
+            Schema(
+                tables=(
+                    _owned("leaky", "app_owner", policies=(leaky,)),
+                    _owned("tight", "app_owner", policies=(tight,)),
+                    _owned("denied", "app_owner", policies=()),
+                ),
+                owner_reachable_members=members,
+            ),
+            mode=mode,
+        )
+        assert _verdict(v, "public.leaky") == "leak"
+        expected = "unverified" if members else "isolated"
+        assert _verdict(v, "public.tight") == expected
+        assert _verdict(v, "public.denied") == expected
