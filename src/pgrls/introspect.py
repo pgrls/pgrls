@@ -290,8 +290,8 @@ WHERE c.relkind IN ('r', 'p')
   -- relacl=NULL and aclexplode yields nothing, so the owner's
   -- always-implicit privileges are invisible. But the moment ANY explicit
   -- GRANT is added, Postgres materializes the FULL ACL including the
-  -- owner's self-grant — which would then surface as a phantom
-  -- DIFF_GRANT_ADDED on the owner (and to_sql() would re-emit GRANT … TO
+  -- owner's self-grant - which would then surface as a phantom
+  -- DIFF_GRANT_ADDED on the owner (and to_sql() would re-emit GRANT ... TO
   -- owner for diff --apply). The owner always holds these privileges, so
   -- it is never a real delta; drop the row so capture is independent of
   -- whether other grants exist.
@@ -356,7 +356,7 @@ SELECT
     pg_get_viewdef(c.oid, true) AS definition,
     -- A `security_invoker = false` view executes as its OWNER, so the RLS of
     -- the tables it reads is evaluated against the owner rather than the
-    -- caller. Whether that is a *bypass* depends on the owner being exempt —
+    -- caller. Whether that is a *bypass* depends on the owner being exempt -
     -- either it owns the table and the table is not FORCE'd, or it is
     -- superuser / BYPASSRLS. `verify --mode reachability` needs both to tell
     -- an exempt owner from an ordinary one; same shape as the SECDEF-function
@@ -481,7 +481,7 @@ JOIN pg_catalog.pg_depend d
  -- from one cluster-wide counter shared across catalogs, so without this
  -- a rewrite-rule dependency on a pg_proc / pg_type / pg_operator object
  -- whose OID happens to collide with a pg_class relation OID would join
- -- through and emit a phantom (ref_schema, ref_name) — a spurious view
+ -- through and emit a phantom (ref_schema, ref_name) - a spurious view
  -- reference that VIEW001/002/003 could then report as an RLS leak. The
  -- function-result deps the fixture notes are tracked via pg_proc, not
  -- pg_class, so they must be structurally excluded here, not by luck.
@@ -493,7 +493,7 @@ WHERE v.relkind IN ('v', 'm')
   -- the view reads.
   AND r.ev_type = '1'
   AND t.relkind IN ('r', 'p', 'v', 'm')  -- tables, partitioned tables, AND
-                                         -- views/matviews so view→view
+                                         -- views/matviews so view->view
                                          -- chains can be resolved in Python
   AND vn.nspname = ANY(%s)
   AND v.oid != t.oid             -- exclude self-rule rows
@@ -761,7 +761,7 @@ SELECT
     n.nspname AS schema_name,
     p.proname AS function_name,
     -- A SQL-standard `BEGIN ATOMIC` body (PG14+) is stored PARSED in
-    -- `prosqlbody`, and `prosrc` is EMPTY — not NULL, so COALESCE alone would
+    -- `prosqlbody`, and `prosrc` is EMPTY - not NULL, so COALESCE alone would
     -- not save us. Every body-reading consumer (VIEW004's table resolver, and
     -- through it `pgrls vector`'s retrieval-path discovery) then sees nothing
     -- and silently skips the function: two functionally identical SECDEF

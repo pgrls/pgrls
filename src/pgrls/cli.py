@@ -661,7 +661,7 @@ def lint(
                     or "No database connection: pass --database-url or set DATABASE_URL."
                 )
             try:
-                with psycopg.connect(effective.database_url) as conn:
+                with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
                     schema = introspect(conn, schemas=effective.schemas)
             except psycopg.Error as exc:
                 raise ToolError(f"Database error: {exc}") from exc
@@ -1091,7 +1091,7 @@ def _connect_and_introspect(
     )
     assert effective.database_url is not None  # guaranteed above
     try:
-        with psycopg.connect(effective.database_url) as conn:
+        with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             schema = introspect(conn, schemas=effective.schemas)
     except psycopg.Error as exc:
         raise ToolError(f"Database error: {exc}") from exc
@@ -1197,7 +1197,7 @@ def _connect_introspect_ctx(
     )
     assert effective.database_url is not None  # guaranteed above
     try:
-        with psycopg.connect(effective.database_url) as conn:
+        with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             conn.isolation_level = isolation
             schema = introspect(conn, schemas=effective.schemas)
             yield effective, conn, schema
@@ -2410,7 +2410,7 @@ def snapshot(
                 "or build a snapshot offline with --sql-file / --snapshot."
             )
         try:
-            with psycopg.connect(effective.database_url) as conn:
+            with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
                 schema = introspect(conn, schemas=effective.schemas)
         except psycopg.Error as exc:
             raise ToolError(f"Database error: {exc}") from exc
@@ -2672,7 +2672,7 @@ def _resolve_diff_source(arg: str, *, schemas: list[str]) -> Schema:
         arg = arg.removeprefix("file://")
     elif "://" in arg:
         try:
-            with psycopg.connect(arg) as conn:
+            with psycopg.connect(arg, client_encoding="utf8") as conn:
                 return introspect(conn, schemas=schemas)
         except psycopg.Error as exc:
             # Do NOT interpolate `arg` — it is a DSN that may embed a
@@ -2855,7 +2855,7 @@ def _apply_migration_for_diff(
         vlog(f"booted in {time.monotonic() - boot_start:.2f}s")
         url = pg.get_connection_url(driver=None)
         try:
-            with psycopg.connect(url, autocommit=True) as conn:
+            with psycopg.connect(url, autocommit=True, client_encoding="utf8") as conn:
                 with conn.cursor() as cur:
                     if not cache_hit:
                         from psycopg import sql
@@ -2929,7 +2929,7 @@ def _apply_migration_for_diff(
                     vlog(f"migration applied in {time.monotonic() - migration_start:.2f}s")
             # 6. Introspect the resulting schema.
             introspect_start = time.monotonic()
-            with psycopg.connect(url) as conn:
+            with psycopg.connect(url, client_encoding="utf8") as conn:
                 result = introspect(conn, schemas=schemas)
             vlog(f"introspected in {time.monotonic() - introspect_start:.2f}s")
             return result
@@ -4398,7 +4398,7 @@ def matrix(
         raise click.UsageError(str(exc)) from exc
     assert effective.database_url is not None  # guaranteed above
     try:
-        with psycopg.connect(effective.database_url) as conn:
+        with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             schema, grid = introspect_for_matrix(conn, effective.schemas)
     except psycopg.Error as exc:
         raise ToolError(f"Database error: {exc}") from exc
@@ -5226,7 +5226,7 @@ def coverage(
 
     assert effective.database_url is not None  # guaranteed above
     try:
-        with psycopg.connect(effective.database_url) as conn:
+        with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             schema = introspect(conn, schemas=effective.schemas)
     except psycopg.Error as exc:
         raise ToolError(f"Database error: {exc}") from exc
@@ -5403,7 +5403,7 @@ def perf(
     assert effective.database_url is not None  # guaranteed above
     stmt_rows: list[StatementStat] | None = None
     try:
-        with psycopg.connect(effective.database_url) as conn:
+        with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             schema = introspect(conn, schemas=effective.schemas)
             stats = collect_table_stats(conn, effective.schemas)
             if statements:

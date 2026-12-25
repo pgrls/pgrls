@@ -255,7 +255,7 @@ def _schema_from_database(database_url: str, schemas: tuple[str, ...]) -> Schema
     from pgrls.introspect import introspect
 
     try:
-        with psycopg.connect(database_url) as conn:
+        with psycopg.connect(database_url, client_encoding="utf8") as conn:
             return introspect(conn, schemas=list(schemas))
     except psycopg.Error as exc:
         # NEVER include `exc` verbatim or `database_url` — either can leak

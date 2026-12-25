@@ -11,6 +11,12 @@ breaking changes — they will be called out in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Every command works on databases that are not UTF8.** On a `SQL_ASCII`
+  database all of them crashed with a `TypeError`; on a `LATIN1` one all of
+  them stopped with an encoding error. pgrls now asks for UTF8 on each
+  connection it opens, and so does `PgrlsTestClient.connect`. A `SQL_ASCII`
+  database can still hold names or function bodies that are not valid UTF8;
+  those are reported as a database error.
 - `pgrls diff --apply --verbose` no longer prints "committed baseline cache"
   when saving the cached image failed; it says `baseline not cached:` and why.
   A Docker error while looking for the image is shown too, instead of passing
