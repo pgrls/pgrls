@@ -4614,7 +4614,7 @@ def _identity_columns_from_config(config_path: str | None) -> frozenset[str] | N
         "demonstrating the leak per --mode: reading the counterexample row back "
         "as an anonymous (anon) or different-tenant (cross-tenant) session, or "
         "(write) INSERTing a row stamped for another tenant and observing it "
-        "admitted. Not supported with --mode escalation (use --probe) or "
+        "admitted. Not supported with --mode anon-write, --mode escalation (use --probe) or "
         "--mode reachability (the leak is a view path; the DETAIL column names "
         "the view to query)."
     ),
@@ -4643,7 +4643,7 @@ def _identity_columns_from_config(config_path: str | None) -> frozenset[str] | N
         "leaks live to a reproduced leak. Exits non-zero on any mismatch or "
         "live-confirmed leak. Requires a live --database-url and a connection "
         "that can create a role (CREATEROLE / superuser); abstains cleanly "
-        "otherwise. Not supported with --emit-repro (run them separately) or with --mode reachability (rejected; that mode reports the static verdict only)."
+        "otherwise. Not supported with --emit-repro (run them separately) or with --mode anon-write / reachability (rejected; those modes report the static verdict only)."
     ),
 )
 @click.option(
@@ -4730,6 +4730,7 @@ def verify(
     stamped for tenant B and observing it admitted (rejected once the WITH CHECK
     is fixed). The proof, made reproducible (re-running won't clobber a
     hand-edited reproduction unless `--force`). Not supported with `--mode
+    anon-write`, `--mode
     escalation` (use `--probe`) or `--mode reachability` (the leak is a view
     path — the DETAIL names the view to query). See the README for scope.
 

@@ -998,7 +998,7 @@ class _Side:
 
     policy: str
     results: tuple[tuple[str, dict[str, object] | None], ...]
-    reason: str
+    reasons: tuple[str, ...]  # why, per result; read only when `unverified`
 
 
 def _side_clause(policy: Policy, side: str) -> tuple[bool, Any]:
@@ -1029,7 +1029,8 @@ def _anon_write_side(
     `prove` models. One role must pass both checks of an UPDATE."""
     present, ast = _side_clause(policy, side)
     if not present:
-        return _Side(policy.name, (("isolated", None),) * len(roles) * len(prove()), "")
+        total = len(roles) * len(prove())
+        return _Side(policy.name, (("isolated", None),) * total, ("",) * total)
     clause_name = (
         "USING" if side == "existing" or policy.with_check_sql is None else "WITH CHECK"
     )
@@ -1061,21 +1062,24 @@ def _anon_write_side(
                 for bare, both in zip(results, floored, strict=True)
             )
     per_role: list[tuple[str, dict[str, object] | None]] = []
+    reasons: list[str] = []
     for role in roles:
         reach = _anon_policy_reachability(schema, policy, {role})
         for result in results:
+            why = reason
             if reach == "unreachable":
                 result = ("isolated", None)
-            elif reach == "unknown" and result[0] != "isolated":
+            elif reach == "unknown" and result[0] == "leak":
                 result = ("unverified", None)
-                reason = (
+                why = (
                     "the role-membership graph was not captured — cannot decide "
                     "whether an anonymous session reaches this policy's role(s) "
                     f"({', '.join(sorted(policy.roles))}); re-run against a live "
                     "database"
                 )
             per_role.append(result)
-    return _Side(policy.name, tuple(per_role), reason)
+            reasons.append(why)
+    return _Side(policy.name, tuple(per_role), tuple(reasons))
 
 
 def _anon_write_proofs(
@@ -1095,6 +1099,7 @@ def _anon_write_proofs(
         verdict: Verdict = "isolated"
         witness: dict[str, object] | None = None
         reason: str | None = None
+        fewest = 0
         for i in range(sessions):
             open_ = {
                 side: [e for e in entries if e.results[i][0] == "leak"]
@@ -1124,10 +1129,14 @@ def _anon_write_proofs(
                     for e in entries
                     if e.results[i][0] == "unverified"
                 ]
-                verdict = "unverified"
-                reason = next(
-                    (e for e in undecided if e.policy == name), undecided[0]
-                ).reason
+                # The session closest to a verdict has the reason worth showing.
+                if verdict == "unverified" and len(undecided) >= fewest:
+                    continue
+                verdict, fewest = "unverified", len(undecided)
+                entry = next((e for e in undecided if e.policy == name), undecided[0])
+                reason = entry.reasons[i]
+                if entry.policy != name:
+                    reason = f"policy {entry.policy}: {reason}"
         proofs.append(PolicyProof(name, verdict, witness, reason, operation))
     return proofs
 

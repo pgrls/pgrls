@@ -4880,6 +4880,39 @@ def test_anon_write_without_the_role_graph_does_not_guess() -> None:
 
 
 @requires_z3
+@pytest.mark.parametrize("anon_roles", [None, {"anon", "web_anon"}])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        _policy("opaque_fn(owner)", command="DELETE"),
+        _policy("opaque_fn(owner)", command="DELETE", roles=("anon", "authenticated")),
+        _policy("true", command="UPDATE", with_check="opaque_fn(owner)"),
+    ],
+)
+def test_anon_write_blames_the_clause_when_the_policy_names_anon(
+    policy, anon_roles
+) -> None:
+    # No role graph, but none is needed to see that `anon` is reached.
+    schema = Schema(tables=(_table("t", policies=(policy,)),), role_memberships=None)
+    v = build_verification(schema, mode="anon-write", anon_roles=anon_roles)
+    [proof] = v.tables[0].proofs
+    assert proof.verdict == "unverified"
+    assert "outside the decidable fragment" in (proof.reason or "")
+
+
+@requires_z3
+def test_anon_write_a_reason_from_another_policy_names_it() -> None:
+    v = _anon_write(
+        _policy("true", name="a", command="UPDATE", with_check="false"),
+        _policy("false", name="b", command="UPDATE", with_check="opaque_fn(owner)"),
+    )
+    assert {p.policy: p.reason for p in v.tables[0].proofs} == {
+        "a": "policy b: WITH CHECK outside the decidable fragment",
+        "b": "WITH CHECK outside the decidable fragment",
+    }
+
+
+@requires_z3
 def test_anon_write_text_names_every_command_and_marks_insert_only() -> None:
     form = render_text(_anon_write(_policy(None, command="INSERT", with_check="true")))
     assert "any row can be anonymously inserted" in form
