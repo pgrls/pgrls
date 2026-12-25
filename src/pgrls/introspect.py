@@ -1,6 +1,7 @@
 """Read RLS-relevant state from `pg_catalog` into a normalized Schema."""
 from __future__ import annotations
 
+import re
 import sys
 from collections import defaultdict
 from collections.abc import Iterator
@@ -2152,23 +2153,52 @@ def folded_letters(conn: psycopg.Connection) -> dict[int, str]:
         return {ord(r["letter"]): r["folded"][1:] for r in cur.fetchall()}
 
 
+def _name_spans(sql: str) -> list[tuple[int, int]]:
+    """Where `sql` holds names (keywords included), quoted or not. Empty for
+    text that does not scan: it does not parse either."""
+    # pglast takes quadratic time to place tokens in non-ASCII text. To its
+    # scanner any such character is a letter, so an ASCII one stands in for it.
+    try:
+        tokens = pglast.parser.scan(re.sub(r"[^\x00-\x7f]", "_", sql))
+    except pglast.parser.ParseError:
+        return []
+    return [(t.start, t.end + 1) for t in tokens if t.name not in _NOT_A_NAME]
+
+
+_NOT_A_NAME = frozenset(
+    ("SCONST", "USCONST", "BCONST", "XCONST", "SQL_COMMENT", "C_COMMENT")
+)
+
+
 def fold_names(sql: str, folded: dict[int, str]) -> str:
     """`sql` with its unquoted names lowercased as the server does."""
-    if sql.isascii():
+    if not folded.keys() & set(map(ord, sql)):
         return sql
-    try:
-        tokens = pglast.parser.scan(sql)
-    except pglast.parser.ParseError:
-        return sql  # does not parse either: untraced
     out, last = [], 0
-    for token in tokens:
-        if token.name == "IDENT":
-            out += [sql[last:token.start]]
-            last = token.end + 1  # `end` is inclusive
-            word = sql[token.start:last]
-            quoted = word.startswith(('"', 'U&"', 'u&"'))
-            out += [word if quoted else word.translate(folded)]
+    for start, end in _name_spans(sql):
+        word = sql[start:end]
+        if not word.endswith('"'):
+            out += [sql[last:start], word.translate(folded)]
+            last = end
     return "".join([*out, sql[last:]])
+
+
+def names_cut_short(sql: str) -> set[str]:
+    """The names in `sql` that pglast, or a UTF8 server, would cut."""
+    names = set()
+    if not sql.isascii() or 'U&"' in sql.upper():
+        for start, end in _name_spans(sql):
+            name = sql[start:end]
+            if name[:3].upper() == 'U&"':
+                name = re.sub(
+                    r"\\(?:\+([0-9A-Fa-f]{6})|([0-9A-Fa-f]{4}))",
+                    lambda m: chr(int(m[1] or m[2], 16)),
+                    name[2:],
+                )
+            name = name.strip('"')
+            if not name.isascii() and len(name.encode(errors="replace")) > 63:
+                names.add(name)
+    return names
 
 
 def _refuse_names_cut_short(schema: Schema, encoding: str) -> None:
@@ -2179,35 +2209,24 @@ def _refuse_names_cut_short(schema: Schema, encoding: str) -> None:
     for table in schema.tables:
         for policy in table.policies:
             texts += [policy.using_sql, policy.with_check_sql]
-    for f in schema.security_definer_functions:
-        texts.append(f.definition)
     functions: tuple[SecdefFunction | ImmutableFunction | UserFunction, ...] = (
         *schema.security_definer_functions,
         *schema.immutable_functions,
         *(schema.user_functions or ()),
     )
     texts += [f.body for f in functions if f.language in ("sql", "plpgsql")]
-    names: set[str] = set()
-    for text in texts:
-        if text is None or text.isascii():
-            continue
-        try:
-            tokens = pglast.parser.scan(text)
-        except pglast.parser.ParseError:
-            continue  # does not parse either
-        for token in tokens:
-            if token.name == "IDENT":
-                name = text[token.start : token.end + 1].strip('"')
-                if not name.isascii() and len(name.encode()) > 63:
-                    names.add(name)
+    names = set().union(*(names_cut_short(text) for text in texts if text))
+    for f in schema.security_definer_functions:
+        # The whole CREATE FUNCTION, whose own name nothing reads back.
+        names |= names_cut_short(f.definition or "") - {f.function_name}
     if names:
         shown = ", ".join(repr(n) for n in sorted(names)[:3])
         more = f" and {len(names) - 3} more" if len(names) > 3 else ""
         raise ValueError(
-            f"This database is encoded in {encoding}, and its policies, views "
-            "or functions use names that are longer than 63 bytes in UTF8: "
-            f"{shown}{more}. pgrls reads SQL as UTF8, where Postgres cuts a "
-            "name at 63 bytes, and could take one for another. Use shorter "
+            f"This database is encoded in {encoding}, and its policies, views, "
+            "rules or functions use names that are longer than 63 bytes in "
+            f"UTF8: {shown}{more}. pgrls reads SQL as UTF8, where Postgres cuts "
+            "a name at 63 bytes, and could take one for another. Use shorter "
             "names there."
         )
 

@@ -74,7 +74,7 @@ from pgrls.history import (
     load_snapshots,
 )
 from pgrls.history import render as render_history
-from pgrls.introspect import introspect
+from pgrls.introspect import introspect, names_cut_short
 from pgrls.model import Schema
 from pgrls.matrix import MATRIX_FORMATS, build_matrix, introspect_for_matrix
 from pgrls.matrix import render as render_matrix
@@ -2706,6 +2706,29 @@ def _resolve_diff_source(arg: str, *, schemas: list[str]) -> Schema:
     )
 
 
+def _refuse_names_cut_in_one_source(base: Schema, head: Schema) -> None:
+    """A name legal in, say, WIN1251 can be too long for UTF8, where Postgres
+    cuts it. Compared with a UTF8 copy, one table then looks dropped and another
+    added, which hides what happened to its policies."""
+    sides = [
+        {
+            name
+            for t in schema.tables
+            for name in (t.schema, t.name, *t.columns, *(p.name for p in t.policies))
+        }
+        for schema in (base, head)
+    ]
+    for one, other in (sides, sides[::-1]):
+        for name in sorted(one - other):
+            cut = name.encode()[:63].decode(errors="ignore")
+            if cut != name and cut in other:
+                raise ToolError(
+                    f"Cannot compare these: {name!r} is longer than 63 bytes in "
+                    f"UTF8, and one side holds it cut to {cut!r}. Compare two "
+                    "databases with the same encoding, or use a shorter name."
+                )
+
+
 def _apply_migration_for_diff(
     *,
     base_schema: Schema,
@@ -2756,6 +2779,12 @@ def _apply_migration_for_diff(
         # can't fabricate the CREATE TABLE statements. Surface the
         # clear "re-capture against v0.5+" message.
         raise ToolError(str(exc)) from exc
+    if cut := sorted(names_cut_short(baseline_sql)):
+        raise ToolError(
+            f"--apply rebuilds the base in a UTF8 database, where Postgres cuts "
+            f"a name at 63 bytes; {cut[0]!r} is longer. Use a shorter name, or "
+            "compare with a database the migration has been applied to."
+        )
 
     migration_sql = Path(migration_path).read_text(encoding="utf-8")
 
@@ -3247,6 +3276,7 @@ def diff(
     else:
         assert head is not None  # guaranteed by the fallback chain above
         head_schema = _resolve_diff_source(head, schemas=schema_list)
+        _refuse_names_cut_in_one_source(base_schema, head_schema)
 
     changes = diff_schemas(
         base_schema,

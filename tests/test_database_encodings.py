@@ -10,6 +10,7 @@ import ast
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Generator
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -134,6 +135,8 @@ _LONG = "договоры_аренды_нежилых_помещений_арх�
         # of it, and two aliases cut alike made `x.id = y.id` always true.
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql IMMUTABLE AS "
         f"'WITH \"{_LONG}\" AS (SELECT 1) SELECT 1'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS "
+        "'SELECT 1 FROM U&\"" + "".join(f"\\{ord(c):04x}" for c in _LONG) + "\"'",
         f'CREATE POLICY p ON t USING (EXISTS (SELECT FROM t AS "{_LONG}"))',
         f"CREATE POLICY p ON t USING ('a'::\"{_LONG}\" = 'a')",
     ],
@@ -172,6 +175,52 @@ def test_a_long_name_no_sql_uses_is_fine(win1251: str, command: str) -> None:
         assert _LONG in result.output
 
 
+@pytest.fixture
+def long_named(win1251: str) -> str:
+    with psycopg.connect(win1251, client_encoding="utf8", autocommit=True) as conn:
+        _create_long_named(conn)
+    return win1251
+
+
+def _create_long_named(conn: psycopg.Connection) -> None:
+    conn.execute(f'CREATE TABLE "{_LONG}" (id int, tenant_id text)')
+    conn.execute(f'ALTER TABLE "{_LONG}" ENABLE ROW LEVEL SECURITY')
+    conn.execute(f'ALTER TABLE "{_LONG}" FORCE ROW LEVEL SECURITY')
+    conn.execute(f'CREATE POLICY p ON "{_LONG}" USING (tenant_id = \'a\')')
+
+
+def test_diff_apply_refuses_a_name_its_utf8_database_would_cut(
+    long_named: str, tmp_path: Path
+) -> None:
+    """The rebuilt table had a shorter name, so opening its policy to everyone
+    was graded as one table dropped (breaking) and another added (safe)."""
+    migration = tmp_path / "open.sql"
+    migration.write_text(f'ALTER POLICY p ON "{_LONG}" USING (true);', encoding="utf-8")
+    result = CliRunner().invoke(main, ["diff", long_named, "--apply", str(migration)])
+    assert result.exit_code == 2
+    assert _LONG in result.output
+
+
+def test_diff_refuses_a_side_that_holds_a_name_cut(
+    long_named: str, pg_url: str, pg_conn
+) -> None:
+    _create_long_named(pg_conn)  # UTF8: Postgres cuts the name, with a notice
+    for sides in ((long_named, pg_url), (pg_url, long_named)):
+        result = CliRunner().invoke(main, ["diff", *sides])
+        assert result.exit_code == 2, result.output
+        assert "Cannot compare these" in result.output
+
+
+def test_diff_compares_long_names_within_one_encoding(long_named: str, tmp_path) -> None:
+    base = tmp_path / "base.json"
+    CliRunner().invoke(main, ["snapshot", "-o", str(base), "--database-url", long_named])
+    with psycopg.connect(long_named, client_encoding="utf8", autocommit=True) as conn:
+        conn.execute(f'ALTER POLICY p ON "{_LONG}" USING (true)')
+    result = CliRunner().invoke(main, ["diff", str(base), long_named])
+    assert result.exit_code == 1, result.output
+    assert "DANGEROUS" in result.output
+
+
 def test_names_in_a_body_are_lowercased_as_the_server_does() -> None:
     # The images the suite runs on have no single-byte locale, so the letters
     # a German LATIN1 server reports are given here.
@@ -183,6 +232,11 @@ def test_names_in_a_body_are_lowercased_as_the_server_does() -> None:
     )
     assert fold("BEGIN PERFORM 1 FROM Übung; END", german).endswith("übung; END")
     assert fold("SELECT 'unterminated Ü", german) == "SELECT 'unterminated Ü"
+    # pglast places tokens in non-ASCII text in quadratic time: 13 s for this.
+    body = "PERFORM 1 FROM Übung; -- Prüfung\n" * 4000
+    started = time.monotonic()
+    assert fold(body, german) == body.replace("Ü", "ü")
+    assert time.monotonic() - started < 5
 
 
 def test_a_generated_reproduction_runs(encoded_url: str, tmp_path: Path) -> None:
