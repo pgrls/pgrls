@@ -4798,6 +4798,53 @@ def test_anon_write_an_update_needs_one_session_to_pass_both_checks() -> None:
 
 
 @requires_z3
+def test_anon_write_an_update_needs_one_role_to_pass_both_checks() -> None:
+    def update(role_b: str) -> Schema:
+        return Schema(
+            tables=(
+                _table(
+                    "t",
+                    policies=(
+                        _policy("true", name="a", command="UPDATE", with_check="false"),
+                        _policy(
+                            "false",
+                            name="b",
+                            command="UPDATE",
+                            with_check="true",
+                            roles=(role_b,),
+                        ),
+                    ),
+                ),
+            ),
+            role_memberships=(),
+        )
+
+    roles = {"anon", "web_anon"}
+    for role_b, verdict in (("web_anon", "isolated"), ("anon", "leak")):
+        v = build_verification(update(role_b), mode="anon-write", anon_roles=roles)
+        assert _commands(v)["UPDATE"] == verdict
+
+
+@requires_z3
+def test_anon_write_names_the_clause_it_could_not_decide() -> None:
+    def reason(*policies: Policy) -> str:
+        return render_text(_anon_write(*policies))
+
+    opaque = "opaque_fn(owner)"
+    floor = _policy("id > 0", name="r", permissive=False, command="DELETE")
+    assert "USING outside the decidable fragment" in reason(
+        _policy(opaque, command="DELETE"), floor
+    )
+    assert "WITH CHECK outside the decidable fragment" in reason(
+        _policy(None, command="INSERT", with_check=opaque)
+    )
+    assert "restrictive policy predicate" in reason(
+        _policy("true", command="DELETE"),
+        _policy(opaque, name="r", permissive=False, command="DELETE"),
+    )
+
+
+@requires_z3
 def test_anon_write_undecided_clauses_are_unverified_not_proven() -> None:
     opaque = "opaque_fn(owner)"
     assert _commands(_anon_write(_policy(opaque)))["DELETE"] == "unverified"

@@ -2,7 +2,7 @@
 
 Where `pgrls lint` *flags* a suspicious policy (SEC004 / SEC038) and `pgrls
 matrix` *summarizes* who-can-read-what, `pgrls verify` **proves** — with Z3 —
-a concrete safety property and hands back a counterexample when it fails. Five
+a concrete safety property and hands back a counterexample when it fails. Six
 complementary threat models (`--mode`):
 
 * ``anon`` (default) — for every RLS-protected table, can an *anonymous*
@@ -24,6 +24,8 @@ complementary threat models (`--mode`):
   the most CVE-adjacent footgun (CVE-2025-48757): a policy that scopes reads but
   not writes lets a tenant stamp data for another tenant. The write-side lint
   rules SEC006 / SEC020 / SEC028 / SEC040 are its heuristic fallback.
+* ``anon-write`` — can an anonymous session insert, change or delete *any* row?
+  Per command; see `build_anon_write`.
 * ``escalation`` — can a low-trust role that reaches a table's *owner* (via the
   `pg_auth_members` closure) ``SET ROLE`` to it and read past RLS the owner is
   exempt from? Composes the ``cross-tenant`` verdict with that reachability.
@@ -1012,59 +1014,72 @@ def _side_clause(policy: Policy, side: str) -> tuple[bool, Any]:
     return False, None
 
 
+_SessionResults = tuple[tuple[str, dict[str, object] | None], ...]
+
+
 def _anon_write_side(
     schema: Schema,
     policy: Policy,
     side: str,
     floors: list[Policy],
-    anon_roles: set[str],
-    prove: Callable[[Any], tuple[tuple[str, dict[str, object] | None], ...]],
-    sessions: int,
+    roles: list[str],
+    prove: Callable[..., _SessionResults],
 ) -> _Side:
-    def same(verdict: str, reason: str = "") -> _Side:
-        return _Side(policy.name, ((verdict, None),) * sessions, reason)
-
+    """`policy`'s check on `side`, for each anonymous role in each session
+    `prove` models. One role must pass both checks of an UPDATE."""
     present, ast = _side_clause(policy, side)
-    reach = _anon_policy_reachability(schema, policy, anon_roles)
-    if not present or reach == "unreachable":
-        return same("isolated")
-    if ast is None:
-        return same("unverified", "write-check not available")
-    results = prove(ast)
-    reason = "write-check outside the decidable fragment"
-    if all(v == "isolated" for v, _ in results):
-        return _Side(policy.name, results, "")
-    if reach == "unknown":
-        return same(
-            "unverified",
-            "the role-membership graph was not captured — cannot decide whether "
-            "an anonymous session reaches this policy's role(s) "
-            f"({', '.join(sorted(policy.roles))}); re-run against a live database",
-        )
-    clauses = [
-        clause
-        for clause in (
-            _side_clause(f, side) for f in floors if _floor_applies(policy, f, "anon")
-        )
-        if clause[0]
-    ]
-    if clauses:
-        floored: tuple[tuple[str, dict[str, object] | None], ...]
-        if any(clause is None for _, clause in clauses):
-            floored = (("unverified", None),) * sessions
-        else:
-            floored = prove(_compose_with_floor(ast, [c for _, c in clauses]))
-        # A floor only narrows: what is isolated without it stays so.
-        results = tuple(
-            bare if bare[0] == "isolated" else both
-            for bare, both in zip(results, floored, strict=True)
-        )
-        reason = "restrictive write floor predicate could not be modeled"
-    return _Side(policy.name, results, reason)
+    if not present:
+        return _Side(policy.name, (("isolated", None),) * len(roles) * len(prove()), "")
+    clause_name = (
+        "USING" if side == "existing" or policy.with_check_sql is None else "WITH CHECK"
+    )
+    undecided = (("unverified", None),) * len(prove())
+    reason = f"{clause_name} not available"
+    results: _SessionResults = undecided
+    if ast is not None:
+        results = prove(ast)
+        reason = f"{clause_name} outside the decidable fragment"
+        clauses = [
+            clause
+            for clause in (
+                _side_clause(f, side)
+                for f in floors
+                if _floor_applies(policy, f, "anon")
+            )
+            if clause[0]
+        ]
+        if clauses and any(v != "isolated" for v, _ in results):
+            if any(clause is None for _, clause in clauses):
+                floored: _SessionResults = undecided
+            else:
+                floored = prove(ast, *(clause for _, clause in clauses))
+            if all(v != "unverified" for v, _ in results):
+                reason = "restrictive policy predicate could not be modeled"
+            # A floor only narrows: what is isolated without it stays so.
+            results = tuple(
+                bare if bare[0] == "isolated" else both
+                for bare, both in zip(results, floored, strict=True)
+            )
+    per_role: list[tuple[str, dict[str, object] | None]] = []
+    for role in roles:
+        reach = _anon_policy_reachability(schema, policy, {role})
+        for result in results:
+            if reach == "unreachable":
+                result = ("isolated", None)
+            elif reach == "unknown" and result[0] != "isolated":
+                result = ("unverified", None)
+                reason = (
+                    "the role-membership graph was not captured — cannot decide "
+                    "whether an anonymous session reaches this policy's role(s) "
+                    f"({', '.join(sorted(policy.roles))}); re-run against a live "
+                    "database"
+                )
+            per_role.append(result)
+    return _Side(policy.name, tuple(per_role), reason)
 
 
 def _anon_write_proofs(
-    operation: str, sides: dict[str, list[_Side]], sessions: int
+    operation: str, sides: dict[str, list[_Side]]
 ) -> list[PolicyProof]:
     """One proof per policy for `operation`.
 
@@ -1072,7 +1087,9 @@ def _anon_write_proofs(
     pass the existing-row check of one policy and the new-row check of another
     (measured on PG17). It goes through when, in ONE session, some policy
     admits on every side; a policy leaks when it is part of that."""
-    names = [s.policy for s in next(iter(sides.values()))]
+    one_side = next(iter(sides.values()))
+    names = [s.policy for s in one_side]
+    sessions = len(one_side[0].results)
     proofs: list[PolicyProof] = []
     for name in names:
         verdict: Verdict = "isolated"
@@ -1134,11 +1151,24 @@ def build_anon_write(
         for anon_jwt in (False, True)
     ]
 
-    def prove(ast: Any) -> tuple[tuple[str, dict[str, object] | None], ...]:
-        return tuple(
-            prove_anon_session(ast, auth_functions, anon_jwt=jwt, set_gucs=state)
-            for state, jwt in sessions
-        )
+    # One clause backs up to four checks (a FOR ALL policy's USING); keyed by
+    # identity, which holds while `schema` does.
+    proven: dict[tuple[int, ...], _SessionResults] = {}
+
+    def prove(*clauses: Any) -> _SessionResults:
+        """The AND of `clauses` in every session (none: `true`)."""
+        if not clauses:
+            return (("leak", {}),) * len(sessions)
+        key = tuple(id(c) for c in clauses)
+        if key not in proven:
+            ast = clauses[0]
+            if len(clauses) > 1:
+                ast = _compose_with_floor(ast, list(clauses[1:]))
+            proven[key] = tuple(
+                prove_anon_session(ast, auth_functions, anon_jwt=jwt, set_gucs=state)
+                for state, jwt in sessions
+            )
+        return proven[key]
 
     tables: list[TableVerdict] = []
     for table in sorted(schema.tables, key=lambda t: t.qualified_name):
@@ -1155,14 +1185,12 @@ def build_anon_write(
             if permissive:
                 sides = {
                     side: [
-                        _anon_write_side(
-                            schema, p, side, floors, roles, prove, len(sessions)
-                        )
+                        _anon_write_side(schema, p, side, floors, sorted(roles), prove)
                         for p in permissive
                     ]
                     for side in _OPERATION_SIDES[operation]
                 }
-                proofs += _anon_write_proofs(operation, sides, len(sessions))
+                proofs += _anon_write_proofs(operation, sides)
         tables.append(
             TableVerdict(
                 table.qualified_name,
@@ -1186,7 +1214,7 @@ def _anon_write_note(
     ]
     notes: list[str] = []
     if leaking == ["INSERT"] and not any(p.verdict == "unverified" for p in proofs):
-        notes.append("insert-only: no existing row can be changed or deleted")
+        notes.append("insert-only: its policies let no existing row be changed or deleted")
     # Without the membership graph a grant held through a group is not visible.
     if schema.role_memberships is not None:
         lacking = [c for c in leaking if not _anon_holds(schema, table, anon_roles, c)]
