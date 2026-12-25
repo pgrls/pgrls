@@ -10,6 +10,8 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+## [0.60.0] - 2026-12-25
+
 ### Added
 - **`pgrls verify --mode anon-write` proves that no anonymous session can
   insert, change or delete a row.** No mode checked this: `anon` is about
