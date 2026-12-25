@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import random
+from dataclasses import replace
 from pathlib import Path
 
 import psycopg
@@ -20,6 +22,7 @@ from pgrls.diff._z3_compare import (
 )
 from pgrls.introspect import introspect
 from pgrls.model import (
+    Grant,
     OwnerReachableMember,
     Policy,
     RoleMembership,
@@ -4690,3 +4693,380 @@ def test_against_reports_a_leak_as_new_when_the_owner_was_already_reachable(
         assert [t["table"] for t in delta["new_leaks"]] == new
         assert delta["preexisting_leaks"] == []
         assert delta["new_unverified"] == []  # withheld in the base too
+
+
+# ---------------------------------------------------------------------------
+# --mode anon-write
+# ---------------------------------------------------------------------------
+
+
+def _anon_write(*policies: Policy, **schema: object) -> Verification:
+    return build_verification(
+        Schema(
+            tables=(_table("t", policies=policies),),
+            role_memberships=(),
+            **schema,  # type: ignore[arg-type]
+        ),
+        mode="anon-write",
+    )
+
+
+def _commands(v: Verification) -> dict[str, str]:
+    """The table's verdict per command."""
+    rank = ["isolated", "unverified", "leak"]
+    out = {"INSERT": "isolated", "UPDATE": "isolated", "DELETE": "isolated"}
+    for p in v.tables[0].proofs:
+        assert p.command is not None
+        out[p.command] = max(out[p.command], p.verdict, key=rank.index)
+    return out
+
+
+_OWN = "owner = auth.uid()"
+
+
+@requires_z3
+@pytest.mark.parametrize(
+    ("policies", "expected"),
+    [
+        # Every expectation is what PG17 did for the same policies as `anon`.
+        ([_policy(_OWN)], ""),
+        ([_policy("true")], "INSERT UPDATE DELETE"),
+        ([_policy(None, with_check="true")], "INSERT"),
+        ([_policy(None, command="UPDATE", with_check="true")], ""),
+        ([_policy(None, command="INSERT")], ""),
+        ([_policy("auth.uid() IS NULL OR " + _OWN, command="DELETE")], "DELETE"),
+        # The new row must pass too: an open USING alone changes nothing.
+        ([_policy("true", command="UPDATE", with_check=_OWN)], ""),
+        # ...but the two checks may come from two policies.
+        (
+            [
+                _policy("true", name="a", command="UPDATE", with_check=_OWN),
+                _policy(_OWN, name="b", command="UPDATE", with_check="true"),
+            ],
+            "UPDATE",
+        ),
+        # A restrictive policy narrows only the commands it is for, and with
+        # no USING it leaves DELETE alone.
+        (
+            [_policy("true"), _policy("false", name="r", permissive=False)],
+            "",
+        ),
+        (
+            [
+                _policy("true"),
+                _policy(None, name="r", permissive=False, with_check="false"),
+            ],
+            "DELETE",
+        ),
+        (
+            [
+                _policy("true"),
+                _policy("false", name="r", permissive=False, command="UPDATE"),
+            ],
+            "INSERT DELETE",
+        ),
+        (
+            [
+                _policy("true"),
+                _policy("false", name="r", permissive=False, command="SELECT"),
+            ],
+            "INSERT UPDATE DELETE",
+        ),
+        # A read policy never makes a write possible.
+        ([_policy("true", command="SELECT")], ""),
+        # `authenticated` is not anonymous.
+        ([_policy("true", roles=("authenticated",))], ""),
+    ],
+)
+def test_anon_write_verdict_per_command(policies, expected) -> None:
+    v = _anon_write(*policies)
+    leaks = [c for c, verdict in _commands(v).items() if verdict == "leak"]
+    assert leaks == expected.split()
+    assert "unverified" not in _commands(v).values()
+    assert v.has_leak == bool(expected)
+
+
+@requires_z3
+def test_anon_write_an_update_needs_one_session_to_pass_both_checks() -> None:
+    # The anon-key session passes only USING, the JWT-less one only the check.
+    v = _anon_write(
+        _policy(
+            "auth.role() = 'anon'", command="UPDATE", with_check="auth.role() IS NULL"
+        )
+    )
+    assert _commands(v)["UPDATE"] == "isolated"
+
+
+@requires_z3
+def test_anon_write_an_update_needs_one_role_to_pass_both_checks() -> None:
+    def update(role_b: str) -> Schema:
+        return Schema(
+            tables=(
+                _table(
+                    "t",
+                    policies=(
+                        _policy("true", name="a", command="UPDATE", with_check="false"),
+                        _policy(
+                            "false",
+                            name="b",
+                            command="UPDATE",
+                            with_check="true",
+                            roles=(role_b,),
+                        ),
+                    ),
+                ),
+            ),
+            role_memberships=(),
+        )
+
+    roles = {"anon", "web_anon"}
+    for role_b, verdict in (("web_anon", "isolated"), ("anon", "leak")):
+        v = build_verification(update(role_b), mode="anon-write", anon_roles=roles)
+        assert _commands(v)["UPDATE"] == verdict
+
+
+@requires_z3
+def test_anon_write_names_the_clause_it_could_not_decide() -> None:
+    def reason(*policies: Policy) -> str:
+        return render_text(_anon_write(*policies))
+
+    opaque = "opaque_fn(owner)"
+    floor = _policy("id > 0", name="r", permissive=False, command="DELETE")
+    assert "USING outside the decidable fragment" in reason(
+        _policy(opaque, command="DELETE"), floor
+    )
+    assert "WITH CHECK outside the decidable fragment" in reason(
+        _policy(None, command="INSERT", with_check=opaque)
+    )
+    assert "restrictive policy predicate" in reason(
+        _policy("true", command="DELETE"),
+        _policy(opaque, name="r", permissive=False, command="DELETE"),
+    )
+
+
+@requires_z3
+def test_anon_write_undecided_clauses_are_unverified_not_proven() -> None:
+    opaque = "opaque_fn(owner)"
+    assert _commands(_anon_write(_policy(opaque)))["DELETE"] == "unverified"
+    # The other side is closed, so what the opaque one says does not matter.
+    v = _anon_write(_policy(opaque, command="UPDATE", with_check=_OWN))
+    assert _commands(v)["UPDATE"] == "isolated"
+    # One policy leaks; the other is still not proven.
+    v = _anon_write(
+        _policy("true", name="a", command="DELETE"),
+        _policy(opaque, name="b", command="DELETE"),
+    )
+    assert {p.policy: p.verdict for p in v.tables[0].proofs} == {
+        "a": "leak",
+        "b": "unverified",
+    }
+    # Present but unparsed is not absent.
+    unparsed = replace(_policy("true", command="DELETE"), using_ast=None)
+    assert _commands(_anon_write(unparsed))["DELETE"] == "unverified"
+    floor = replace(_policy("false", name="r", permissive=False), using_ast=None)
+    v = _anon_write(_policy("true", command="DELETE"), floor)
+    assert _commands(v)["DELETE"] == "unverified"
+
+
+@requires_z3
+def test_anon_write_without_the_role_graph_does_not_guess() -> None:
+    schema = Schema(
+        tables=(_table("t", policies=(_policy("true", roles=("staff",)),)),),
+        role_memberships=None,
+    )
+    [t] = build_verification(schema, mode="anon-write").tables
+    assert t.verdict == "unverified"
+    assert "role-membership graph" in (t.proofs[0].reason or "")
+
+
+@requires_z3
+@pytest.mark.parametrize("anon_roles", [None, {"anon", "web_anon"}])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        _policy("opaque_fn(owner)", command="DELETE"),
+        _policy("opaque_fn(owner)", command="DELETE", roles=("anon", "authenticated")),
+        _policy("true", command="UPDATE", with_check="opaque_fn(owner)"),
+    ],
+)
+def test_anon_write_blames_the_clause_when_the_policy_names_anon(
+    policy, anon_roles
+) -> None:
+    # No role graph, but none is needed to see that `anon` is reached.
+    schema = Schema(tables=(_table("t", policies=(policy,)),), role_memberships=None)
+    v = build_verification(schema, mode="anon-write", anon_roles=anon_roles)
+    [proof] = v.tables[0].proofs
+    assert proof.verdict == "unverified"
+    assert "outside the decidable fragment" in (proof.reason or "")
+
+
+@requires_z3
+def test_anon_write_a_reason_from_another_policy_names_it() -> None:
+    v = _anon_write(
+        _policy("true", name="a", command="UPDATE", with_check="false"),
+        _policy("false", name="b", command="UPDATE", with_check="opaque_fn(owner)"),
+    )
+    assert {p.policy: p.reason for p in v.tables[0].proofs} == {
+        "a": "policy b: WITH CHECK outside the decidable fragment",
+        "b": "WITH CHECK outside the decidable fragment",
+    }
+
+
+@requires_z3
+def test_anon_write_text_names_every_command_and_marks_insert_only() -> None:
+    form = render_text(_anon_write(_policy(None, command="INSERT", with_check="true")))
+    assert "any row can be anonymously inserted" in form
+    assert "insert-only" in form
+    everything = render_text(_anon_write(_policy("is_public")))
+    for verb in ("inserted", "updated", "deleted"):
+        assert f"a row with is_public=True can be anonymously {verb}" in everything
+    assert "insert-only" not in everything
+    assert "RLS default-denies writes" in render_text(_anon_write())
+    assert "no anonymous write" in render_text(_anon_write(_policy(_OWN)))
+
+
+@requires_z3
+def test_anon_write_says_when_only_the_grant_is_missing() -> None:
+    policy = _policy("true", command="DELETE")
+    assert "no anonymous role holds the DELETE privilege" in render_text(
+        _anon_write(policy)
+    )
+    granted = replace(
+        _table("t", policies=(policy,)), grants=(Grant("anon", ("DELETE",)),)
+    )
+    schema = Schema(tables=(granted,), role_memberships=())
+    assert "privilege" not in render_text(build_verification(schema, mode="anon-write"))
+
+
+@requires_z3
+def test_anon_write_an_exempt_role_leaks_every_command() -> None:
+    owned = _owned("t", "app_owner", policies=(_policy(_OWN),))
+    schema = Schema(
+        tables=(owned,),
+        role_memberships=(RoleMembership(member="anon", role="app_owner"),),
+    )
+    v = build_verification(schema, mode="anon-write")
+    assert v.has_leak
+    assert "inserted, updated or deleted" in render_text(v)
+    base = _anon_write(_policy(_OWN))
+    base = replace(base, tables=(replace(base.tables[0], qualified_name="public.t"),))
+    assert len(diff_verifications(base, v).new_leaks) == 3
+
+
+@requires_z3
+def test_anon_write_json_and_sarif() -> None:
+    v = _anon_write(
+        _policy(None, name="ins", command="INSERT", with_check="true"),
+        _policy("true", name="del", command="DELETE"),
+    )
+    [table] = json.loads(render_json(v))["tables"]
+    assert [(p["command"], p["policy"], p["verdict"], p["witness_scope"])
+            for p in table["policies"]] == [
+        ("INSERT", "ins", "leak", "all_rows"),
+        ("DELETE", "del", "leak", "all_rows"),
+    ]
+    [run] = json.loads(render_sarif(v))["runs"]
+    [result] = run["results"]
+    assert result["ruleId"] == "pgrls-anon-write-isolation"
+    assert "inserted" in result["message"]["text"]
+    assert "deleted" in result["message"]["text"]
+
+
+@requires_z3
+def test_anon_write_against_compares_each_command() -> None:
+    # A known contact form must still fail once it lets anyone delete.
+    insert = _policy(None, name="ins", command="INSERT", with_check="true")
+    delete = _policy("true", name="del", command="DELETE")
+    form, both = _anon_write(insert), _anon_write(insert, delete)
+    delta = diff_verifications(form, both)
+    assert [t.proofs[0].command for t in delta.new_leaks] == ["DELETE"]
+    assert [t.proofs[0].command for t in delta.preexisting_leaks] == ["INSERT"]
+    assert "public.t (INSERT)" in render_delta_text(delta)
+    assert not diff_verifications(form, form).new_leaks
+    assert diff_verifications(both, form).fixed_leaks == ("public.t (DELETE)",)
+
+
+@pytest.mark.parametrize("option", [["--probe"], ["--emit-repro", "out"]])
+def test_anon_write_rejects_the_live_options(option) -> None:
+    result = CliRunner().invoke(
+        main,
+        ["verify", "--mode", "anon-write", "--database-url", "postgresql://x", *option],
+    )
+    assert result.exit_code == 2
+    assert f"{option[0]} is not supported with --mode anon-write" in result.output
+
+
+@requires_z3
+@requires_docker
+def test_anon_write_matches_what_postgres_does(pg_url: str) -> None:
+    """Random policy sets: the verdict per command is what `anon` can do."""
+    rng = random.Random(7)
+    clauses = [None, "true", "false", _OWN, "auth.uid() IS NULL", "o = 'pub'",
+               "auth.uid() IS NULL OR " + _OWN]
+    mismatches: list[str] = []
+    with psycopg.connect(pg_url, autocommit=True) as conn:
+        conn.execute("""
+            DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object
+                THEN NULL; END $$;
+            CREATE SCHEMA IF NOT EXISTS auth;
+            GRANT USAGE ON SCHEMA auth TO PUBLIC;
+            CREATE OR REPLACE FUNCTION auth.uid() RETURNS text LANGUAGE sql STABLE
+                AS $$ SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '') $$;
+            CREATE SCHEMA aw; GRANT USAGE ON SCHEMA aw TO anon;
+        """)
+        try:
+            for n in range(60):
+                name = f"t{n}"
+                conn.execute(f"""
+                    CREATE TABLE aw.{name} (owner text, o text);
+                    ALTER TABLE aw.{name} ENABLE ROW LEVEL SECURITY;
+                    ALTER TABLE aw.{name} FORCE ROW LEVEL SECURITY;
+                    GRANT ALL ON aw.{name} TO anon;
+                """)
+                for i in range(rng.randint(1, 4)):
+                    command = rng.choice(["ALL", "INSERT", "UPDATE", "DELETE", "SELECT"])
+                    kind = rng.choice(["PERMISSIVE"] * 3 + ["RESTRICTIVE"])
+                    using = None if command == "INSERT" else rng.choice(clauses)
+                    check = (
+                        None if command in ("SELECT", "DELETE") else rng.choice(clauses)
+                    )
+                    conn.execute(
+                        f"CREATE POLICY p{i} ON aw.{name} AS {kind} FOR {command}"
+                        + (f" USING ({using})" if using else "")
+                        + (f" WITH CHECK ({check})" if check else "")
+                    )
+            v = build_verification(introspect(conn, schemas=["aw"]), mode="anon-write")
+            for t in v.tables:
+                proven = {
+                    c: _commands(replace(v, tables=(t,)))[c]
+                    for c in ("INSERT", "UPDATE", "DELETE")
+                }
+                table = t.qualified_name
+                rows = "('x','pub'), ('x','y'), (NULL,NULL)"
+                did = dict.fromkeys(proven, False)
+                statements = (
+                    [("INSERT", f"INSERT INTO {table} VALUES {row}")
+                     for row in ("('x','pub')", "('x','y')", "(NULL,NULL)")]
+                    + [("UPDATE", f"UPDATE {table} SET owner = 'x', o = {o}")
+                       for o in ("'pub'", "'y'")]
+                    + [("DELETE", f"DELETE FROM {table}")]
+                )
+                for command, statement in statements:
+                    with conn.transaction(force_rollback=True):
+                        conn.execute(f"INSERT INTO {table} VALUES {rows}")
+                        conn.execute("SET LOCAL ROLE anon")
+                        try:
+                            with conn.transaction():
+                                did[command] |= conn.execute(statement).rowcount > 0
+                        except psycopg.errors.InsufficientPrivilege:
+                            pass
+                expected = {c: "leak" if d else "isolated" for c, d in did.items()}
+                if proven != expected:
+                    mismatches.append(f"{table}: proven {proven}, did {expected}")
+            assert len(v.tables) == 60
+        finally:
+            conn.execute("DROP SCHEMA aw CASCADE")
+    assert not mismatches, "\n".join(mismatches)
+    seen = {c for t in v.tables for c, r in _commands(replace(v, tables=(t,))).items()
+            if r == "leak"}
+    assert seen == {"INSERT", "UPDATE", "DELETE"}  # not vacuous

@@ -62,8 +62,17 @@ CLAIMS: dict[Mode, str] = {
         "policies, lets a session that carries one tenant's identity insert, "
         "update or delete no row whose tenant_column holds another. "
         + _PER_POLICY
-        + "No mode checks what an unauthenticated session can write, or what a "
-        "signed-in one writes through a view or a function."
+        + "What a signed-in session writes through a view or a function is "
+        "checked by no mode."
+    ),
+    "anon-write": (
+        "isolated: the table's own policies let no unauthenticated session, "
+        "running as one of anonymous_roles, insert, update or delete any row. "
+        "Verdicts are per policy and command. An update may pass one policy's "
+        "check on the existing row and another's on the new one, so a policy "
+        "can leak only together with another. A table meant to take anonymous "
+        "inserts is a leak too. Writes through a view, a function or a trigger "
+        "are checked by no mode."
     ),
     "escalation": (
         "Lists ways found past a table's policies: a low-trust role that is a "
@@ -96,9 +105,9 @@ LIMITS: tuple[str, ...] = (
     "listed.",
     "An unauthenticated session is taken to run as one of the anonymous_roles "
     "each proof lists. If your API uses another role for it, the anon, "
-    "escalation and reachability verdicts do not describe that session.",
-    "No proof covers what an unauthenticated session can write. The write "
-    "proof is about sessions that carry a tenant's identity.",
+    "anon-write, escalation and reachability verdicts do not describe that session.",
+    "The write proof is about sessions that carry a tenant's identity; the "
+    "anon-write proof is about sessions that carry none.",
     "Sessions are assumed to reach Postgres through an application or API "
     "that sets their identity. A client that can run SQL of its own can set "
     "the settings a policy reads and claim any tenant.",
@@ -121,7 +130,8 @@ LIMITS: tuple[str, ...] = (
     "schema_sha256 identifies the recorded schema, with the server's roles and "
     "memberships. It does not cover every function a policy calls: one can "
     "change without changing the hash.",
-    "anon, cross-tenant and write read the policies, not the table's grants, "
+    "anon, cross-tenant, write and anon-write read the policies, not the "
+    "table's grants, "
     "so a leak may be on a table the session has no privilege on.",
     "A rule with status pass reported nothing under the options shown. It is "
     "a heuristic check, not a proof.",

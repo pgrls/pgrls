@@ -10,6 +10,17 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+### Added
+- **`pgrls verify --mode anon-write` proves that no anonymous session can
+  insert, change or delete a row.** No mode checked this: `anon` is about
+  reads and `write` about signed-in tenants, so a `FOR DELETE USING
+  (auth.uid() IS NULL OR …)` policy that lets anyone empty a table was proven
+  isolated by both. Verdicts are per command, and an `UPDATE` is judged across
+  a table's policies, as Postgres does. A table that takes anonymous inserts
+  on purpose is a `LEAK` marked insert-only; `--against` compares each command
+  on its own. The MCP `verify` tool has the mode, and `pgrls attest` records
+  it as a sixth proof. `--probe` and `--emit-repro` do not support it yet.
+
 ## [0.59.0] - 2026-12-24
 
 ### Added
