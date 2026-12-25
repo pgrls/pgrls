@@ -83,6 +83,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -148,11 +149,14 @@ def cached_image_tag(key: str) -> str:
     return f"{CACHE_IMAGE_REPO}:{key}"
 
 
-def image_exists(tag: str) -> bool:
+def image_exists(
+    tag: str, on_error: Callable[[str], None] = lambda reason: None
+) -> bool:
     """Return True iff a Docker image with ``tag`` is available
     in the local daemon. Returns False on any docker-side error
     (daemon down, network issue, etc.) so the caller falls back
-    cleanly to the cache-miss path rather than crashing.
+    cleanly to the cache-miss path rather than crashing; ``on_error``
+    is told why, so a failed lookup need not pass for a plain miss.
     """
     try:
         import docker
@@ -171,19 +175,21 @@ def image_exists(tag: str) -> bool:
         return False
     except APIError as exc:
         # Docker daemon is reachable but rejected the request —
-        # log and treat as miss. Don't surface to user; they'll
-        # see a working uncached run.
+        # treat as miss. The caller shows it only under --verbose;
+        # others just see a working uncached run.
         logger.debug("docker images.get(%r) APIError: %s", tag, exc)
+        on_error(str(exc) or type(exc).__name__)
         return False
     except Exception as exc:  # noqa: BLE001
         # Catch-all (e.g. docker daemon unreachable). Cache is a
         # best-effort optimization — never fail the diff command
         # because we couldn't talk to docker about the cache.
         logger.debug("docker images.get(%r) unexpected error: %s", tag, exc)
+        on_error(str(exc) or type(exc).__name__)
         return False
 
 
-def commit_baseline(*, container_id: str, tag: str) -> None:
+def commit_baseline(*, container_id: str, tag: str) -> str | None:
     """Commit a running container into a tagged image.
 
     The caller must have already issued ``CHECKPOINT;`` to the
@@ -192,14 +198,15 @@ def commit_baseline(*, container_id: str, tag: str) -> None:
     captured here may have torn writes that confuse the cached
     Postgres on next boot.
 
-    Errors are logged at DEBUG and swallowed — committing is
-    best-effort. A commit failure on run N just means run N+1
-    pays the full setup cost again, not that anything is broken.
+    Returns None on success, else why nothing was cached. Never
+    raises — committing is best-effort. A commit failure on run N
+    just means run N+1 pays the full setup cost again, not that
+    anything is broken.
     """
     try:
         import docker
     except ImportError:
-        return
+        return "the docker SDK is not installed"
 
     repo, _, tag_part = tag.partition(":")
     try:
@@ -213,5 +220,7 @@ def commit_baseline(*, container_id: str, tag: str) -> None:
             conf={"Labels": {CACHE_LABEL_KEY: CACHE_LABEL_VALUE}},
         )
         logger.debug("Committed baseline cache: %s", tag)
+        return None
     except Exception as exc:  # noqa: BLE001
         logger.debug("docker commit %r failed: %s", tag, exc)
+        return str(exc) or type(exc).__name__

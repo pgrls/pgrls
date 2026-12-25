@@ -2819,7 +2819,9 @@ def _apply_migration_for_diff(
         extensions=extension_set,
     )
     cache_tag = _apply_cache.cached_image_tag(cache_key)
-    cache_hit = cache_active and _apply_cache.image_exists(cache_tag)
+    cache_hit = cache_active and _apply_cache.image_exists(
+        cache_tag, on_error=lambda why: vlog(f"cache: lookup failed: {why}")
+    )
 
     # Pick the image to boot. On hit we boot the cached image
     # directly (it inherits postgres:VERSION-alpine's entrypoint
@@ -2908,12 +2910,14 @@ def _apply_migration_for_diff(
                             cur.execute("CHECKPOINT;")
                             wrapped = pg.get_wrapped_container()
                             if wrapped is not None:
-                                _apply_cache.commit_baseline(
+                                failure = _apply_cache.commit_baseline(
                                     container_id=wrapped.id,
                                     tag=cache_tag,
                                 )
                                 vlog(
-                                    f"committed baseline cache {cache_tag} in "
+                                    f"baseline not cached: {failure}"
+                                    if failure
+                                    else f"committed baseline cache {cache_tag} in "
                                     f"{time.monotonic() - commit_start:.2f}s"
                                 )
                     # 5. Apply migration as a single multi-statement
