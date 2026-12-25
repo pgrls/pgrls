@@ -10,6 +10,12 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+### Fixed
+- `pgrls diff --apply --verbose` no longer prints "committed baseline cache"
+  when saving the cached image failed; it says `baseline not cached:` and why.
+  A Docker error while looking for the image is shown too, instead of passing
+  for an ordinary cache miss.
+
 ## [0.60.0] - 2026-12-25
 
 ### Added

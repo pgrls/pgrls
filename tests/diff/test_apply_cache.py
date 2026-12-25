@@ -238,7 +238,14 @@ def test_image_exists_returns_false_on_docker_error(monkeypatch):
         return StubClient()
 
     monkeypatch.setattr(docker, "from_env", fake_from_env)
-    assert _apply_cache.image_exists("pgrls-baseline:abcdef0123456789") is False
+    failures: list[str] = []
+    assert (
+        _apply_cache.image_exists(
+            "pgrls-baseline:abcdef0123456789", on_error=failures.append
+        )
+        is False
+    )
+    assert len(failures) == 1
 
 
 def test_image_exists_returns_false_on_image_not_found(monkeypatch):
@@ -257,7 +264,14 @@ def test_image_exists_returns_false_on_image_not_found(monkeypatch):
         return StubClient()
 
     monkeypatch.setattr(docker, "from_env", fake_from_env)
-    assert _apply_cache.image_exists("pgrls-baseline:nonexistent000000") is False
+    failures: list[str] = []
+    assert (
+        _apply_cache.image_exists(
+            "pgrls-baseline:nonexistent000000", on_error=failures.append
+        )
+        is False
+    )
+    assert failures == []  # an ordinary miss is not a failure
 
 
 def test_image_exists_returns_true_when_present(monkeypatch):
@@ -286,9 +300,9 @@ def test_image_exists_returns_true_when_present(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_commit_baseline_returns_none_when_docker_sdk_missing(monkeypatch):
+def test_commit_baseline_reports_a_missing_docker_sdk(monkeypatch):
     """R18 #5: committing the baseline cache is best-effort. If the
-    `docker` SDK isn't importable, return without raising so
+    `docker` SDK isn't importable, return the reason without raising so
     `pgrls diff --apply` still succeeds (next run just pays full setup
     cost). Mirrors the image_exists SDK-missing test."""
     import builtins
@@ -305,14 +319,13 @@ def test_commit_baseline_returns_none_when_docker_sdk_missing(monkeypatch):
         _apply_cache.commit_baseline(
             container_id="abc123", tag="pgrls-baseline:abcdef0123456789"
         )
-        is None
+        == "the docker SDK is not installed"
     )
 
 
 def test_commit_baseline_swallows_docker_error(monkeypatch):
-    """A docker daemon error during commit must be swallowed (logged at
-    DEBUG), never propagated to fail the diff. Mirrors the image_exists
-    daemon-error test."""
+    """A docker daemon error during commit must never fail the diff; it is
+    returned so `--verbose` can say why nothing was cached."""
     import docker
     from docker.errors import APIError
 
@@ -324,5 +337,5 @@ def test_commit_baseline_swallows_docker_error(monkeypatch):
         _apply_cache.commit_baseline(
             container_id="abc123", tag="pgrls-baseline:abcdef0123456789"
         )
-        is None
+        == "daemon unhappy"
     )

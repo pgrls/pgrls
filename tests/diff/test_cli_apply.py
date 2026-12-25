@@ -592,6 +592,44 @@ def test_diff_apply_verbose_emits_cache_and_timing_telemetry(
         pass
 
 
+def test_diff_apply_verbose_says_when_the_baseline_was_not_cached(
+    pg_url: str, apply_sql, tmp_path: Path, monkeypatch
+) -> None:
+    """The cache is best-effort — a failed lookup or `docker commit` never
+    fails the diff — but neither may pass for a plain miss or a commit."""
+    from pgrls.diff import _apply_cache
+
+    apply_sql("CREATE TABLE public.uncached_orders (id INT);")
+    runner = CliRunner()
+    snap = runner.invoke(
+        main, ["snapshot", "--database-url", pg_url, "--schemas", "public"]
+    )
+    base_path = tmp_path / "base.json"
+    base_path.write_text(snap.output, encoding="utf-8")
+    migration_path = tmp_path / "migration.sql"
+    migration_path.write_text(
+        "ALTER TABLE public.uncached_orders ADD COLUMN note TEXT;\n",
+        encoding="utf-8",
+    )
+
+    def lookup_fails(tag: str, on_error) -> bool:
+        on_error("lookup timed out")
+        return False
+
+    monkeypatch.setattr(_apply_cache, "image_exists", lookup_fails)
+    monkeypatch.setattr(
+        _apply_cache, "commit_baseline", lambda **_: "daemon unhappy"
+    )
+
+    result = runner.invoke(
+        main, ["diff", str(base_path), "--apply", str(migration_path), "--verbose"]
+    )
+    assert result.exit_code == 0, (result.stdout, result.stderr)
+    assert "cache: lookup failed: lookup timed out" in result.stderr
+    assert "baseline not cached: daemon unhappy" in result.stderr
+    assert "committed baseline cache" not in result.stderr
+
+
 def test_diff_apply_baseline_cache_can_be_disabled_via_env(
     pg_url: str, apply_sql, tmp_path: Path, monkeypatch
 ) -> None:
