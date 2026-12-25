@@ -5,6 +5,7 @@ import sys
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any, cast
 
 import pglast
@@ -2111,14 +2112,139 @@ def _fetch_foreign_tables(
     )
 
 
+# pglast reads SQL as a UTF8 server does; two rules differ on other encodings.
+# Postgres limits a name to 63 bytes of the server's encoding, pglast to 63 of
+# UTF8 - so a longer one is cut, and then names another object or none.
+_NAMES_TOO_LONG_SQL = """
+SELECT DISTINCT name
+FROM (
+    SELECT nspname AS name, oid AS schema_oid FROM pg_catalog.pg_namespace
+    UNION ALL
+    SELECT relname, relnamespace FROM pg_catalog.pg_class
+    WHERE relkind IN ('r', 'p', 'v', 'm', 'f')
+    UNION ALL
+    SELECT a.attname, c.relnamespace
+    FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+      AND a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT proname, pronamespace FROM pg_catalog.pg_proc
+) names
+WHERE schema_oid >= 16384 OR schema_oid = 'public'::pg_catalog.regnamespace
+ORDER BY name
+"""
+
+# A single-byte server lowercases a non-ASCII letter of an unquoted name when
+# its locale does; pglast leaves it. `parse_ident` applies the server's rule.
+_FOLDED_LETTERS_SQL = """
+SELECT letter, folded
+FROM (
+    SELECT letter, (pg_catalog.parse_ident('a' || letter))[1] AS folded
+    FROM (
+        SELECT pg_catalog.chr(code) AS letter
+        FROM pg_catalog.generate_series(128, 255) AS code
+    ) letters
+) names
+WHERE folded <> 'a' || letter
+"""
+
+_SINGLE_BYTE_SQL = """
+SELECT pg_catalog.pg_encoding_max_length(encoding) = 1 AS single_byte
+FROM pg_catalog.pg_database
+WHERE datname = pg_catalog.current_database()
+"""
+
+
+def _refuse_names_cut_short(cur: psycopg.Cursor[Any], encoding: str) -> None:
+    cur.execute(_NAMES_TOO_LONG_SQL)
+    names = [
+        row["name"] for row in cur.fetchall() if len(row["name"].encode()) > 63
+    ]
+    if names:
+        more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+        raise ValueError(
+            f"This database is encoded in {encoding}, where these names fit "
+            "Postgres's limit of 63 bytes; in UTF8, which pgrls reads SQL in, "
+            "they do not, so pgrls could take one object for another: "
+            f"{', '.join(repr(n) for n in names[:3])}{more}. Rename them, or "
+            "run pgrls on a copy of the schema with shorter names."
+        )
+
+
+def _fold_names(sql: str, folded: dict[int, str]) -> str:
+    """`sql` with its unquoted names lowercased as the server does."""
+    if sql.isascii():
+        return sql
+    try:
+        tokens = pglast.parser.scan(sql)
+    except pglast.parser.ParseError:
+        return sql  # does not parse either: untraced
+    out, last = [], 0
+    for token in tokens:
+        if token.name == "IDENT":
+            out += [sql[last:token.start]]
+            last = token.end + 1  # `end` is inclusive
+            word = sql[token.start:last]
+            quoted = word.startswith(('"', 'U&"', 'u&"'))
+            out += [word if quoted else word.translate(folded)]
+    return "".join([*out, sql[last:]])
+
+
+def _with_names_folded(schema: Schema, folded: dict[int, str]) -> Schema:
+    """Only function bodies are kept as written; Postgres stores the rest
+    parsed, and prints a non-ASCII name quoted."""
+
+    def fold(body: str) -> str:
+        return _fold_names(body, folded)
+
+    return replace(
+        schema,
+        security_definer_functions=tuple(
+            replace(
+                f,
+                body=fold(f.body),
+                definition=f.definition
+                and f.definition.replace(f.body, fold(f.body)),
+            )
+            for f in schema.security_definer_functions
+        ),
+        immutable_functions=tuple(
+            replace(f, body=fold(f.body)) for f in schema.immutable_functions
+        ),
+        user_functions=schema.user_functions
+        and tuple(
+            replace(f, body=f.body and fold(f.body)) for f in schema.user_functions
+        ),
+    )
+
+
 def introspect(conn: psycopg.Connection, schemas: list[str]) -> Schema:
     """Build a Schema from `pg_catalog` for the given schema list.
 
     Raises ValueError if any requested schema does not exist on the
     connection, or if any requested schema is a Postgres-reserved
     schema (`pg_catalog`, `information_schema`, `pg_toast`,
-    `pg_temp_*`, `pg_toast_temp_*`).
+    `pg_temp_*`, `pg_toast_temp_*`), or if the database holds a name
+    pgrls would misread (`_refuse_names_cut_short`).
     """
+    encoding = conn.info.parameter_status("server_encoding")
+    # SQL_ASCII holds bytes, here read as UTF8: its limit is pglast's, and
+    # lowercasing single bytes of a UTF8 letter leaves no valid name.
+    if encoding in ("UTF8", "SQL_ASCII"):
+        return _introspect(conn, schemas)
+    with conn.cursor(row_factory=dict_row) as cur:
+        _refuse_names_cut_short(cur, str(encoding))
+        cur.execute(_SINGLE_BYTE_SQL)
+        folded: dict[int, str] = {}
+        if (row := cur.fetchone()) and row["single_byte"]:
+            cur.execute(_FOLDED_LETTERS_SQL)
+            folded = {ord(r["letter"]): r["folded"][1:] for r in cur.fetchall()}
+    schema = _introspect(conn, schemas)
+    return _with_names_folded(schema, folded) if folded else schema
+
+
+def _introspect(conn: psycopg.Connection, schemas: list[str]) -> Schema:
     if not schemas:
         return Schema(tables=(), views=())
 

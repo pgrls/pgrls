@@ -572,7 +572,7 @@ def _build_statements(
                     f"-- NOTE: {name} is readable where pgrls introspected, but"
                 )
                 setup.append(
-                    "-- could not be attributed to the server — it may be that"
+                    "-- could not be attributed to the server - it may be that"
                 )
                 setup.append(
                     "-- connection's own option. Left UNSET here, which is what"
@@ -592,7 +592,7 @@ def _build_statements(
                     f"-- NOTE: {name} is set at server level but its value was"
                 )
                 setup.append(
-                    "-- not captured (that needs pg_file_settings) — substitute"
+                    "-- not captured (that needs pg_file_settings) - substitute"
                 )
                 setup.append("-- the value your server uses.")
             setup.append(
@@ -1206,7 +1206,9 @@ _LEAK_QUERY = {_py_str(leak_query)}
     reason="set DATABASE_URL to a throwaway Postgres to run this reproduction",
 )
 def test_{stem}_{test_suffix}() -> None:
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+    with psycopg.connect(
+        os.environ["DATABASE_URL"], client_encoding="utf8"
+    ) as conn:
         with conn.cursor() as cur:
             for stmt in _SETUP:
                 cur.execute(stmt)

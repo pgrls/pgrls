@@ -661,7 +661,9 @@ def test_collect_statements_none_when_view_unreadable() -> None:
     # Extension registered but the view query errors (search_path / perms):
     # roll back and degrade to None rather than let the error escape.
     conn = _FakeStmtConn(True, [], raise_on_query=True)
-    assert collect_statements(conn) is None
+    reasons: list[str] = []
+    assert collect_statements(conn, on_error=reasons.append) is None
+    assert len(reasons) == 1
     assert conn.rolled_back is True
 
 

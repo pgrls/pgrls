@@ -5402,12 +5402,15 @@ def perf(
 
     assert effective.database_url is not None  # guaranteed above
     stmt_rows: list[StatementStat] | None = None
+    unreadable: list[str] = []
     try:
         with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             schema = introspect(conn, schemas=effective.schemas)
             stats = collect_table_stats(conn, effective.schemas)
             if statements:
-                stmt_rows = collect_statements(conn)
+                stmt_rows = collect_statements(
+                    conn, on_error=unreadable.append
+                )
     except psycopg.Error as exc:
         raise ToolError(f"Database error: {exc}") from exc
     except ValueError as exc:
@@ -5423,7 +5426,7 @@ def perf(
         if stmt_rows is None:
             click.echo(
                 "pgrls: --statements: pg_stat_statements is unavailable "
-                "(extension not installed, or registered but unreadable); "
+                f"({unreadable[0] if unreadable else 'extension not installed'}); "
                 "reporting table-level stats only.",
                 err=True,
             )

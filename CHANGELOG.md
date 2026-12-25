@@ -11,12 +11,17 @@ breaking changes — they will be called out in this file.
 ## [Unreleased]
 
 ### Fixed
-- **Every command works on databases that are not UTF8.** On a `SQL_ASCII`
-  database all of them crashed with a `TypeError`; on a `LATIN1` one all of
-  them stopped with an encoding error. pgrls now asks for UTF8 on each
-  connection it opens, and so does `PgrlsTestClient.connect`. A `SQL_ASCII`
-  database can still hold names or function bodies that are not valid UTF8;
-  those are reported as a database error.
+- **pgrls works on databases that are not UTF8.** On a `SQL_ASCII` database
+  every command crashed with a `TypeError`; on a `LATIN1` one every command
+  stopped with an encoding error. pgrls now asks for UTF8 on each connection it
+  opens, as do `PgrlsTestClient.connect` and the tests `--emit-repro` writes,
+  and it lowercases a non-ASCII letter of an unquoted name in a function body
+  where the server does. Two cases stop with an error: a table, column, schema
+  or function name that is longer than 63 bytes once in UTF8, which pgrls would
+  misread, and a `SQL_ASCII` database holding text that is not valid UTF8.
+- `pgrls perf --statements` reads only the current database's statements, and
+  says why `pg_stat_statements` could not be read instead of always blaming a
+  missing extension.
 - `pgrls diff --apply --verbose` no longer prints "committed baseline cache"
   when saving the cached image failed; it says `baseline not cached:` and why.
   A Docker error while looking for the image is shown too, instead of passing
