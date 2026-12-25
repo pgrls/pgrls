@@ -242,60 +242,68 @@ def test_only_a_server_that_lowercases_says_so_in_its_snapshot() -> None:
     assert "folds_non_ascii" not in does_not.to_snapshot()
 
 
-def test_names_only_one_server_lowercased_are_not_compared(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("table", "using"),
+    [
+        ("заказы", "id = 1"),
+        # A name only the policy mentions: its two forms read as two functions.
+        ("orders", '"текущий_арендатор"() = 1'),
+    ],
+)
+def test_a_side_that_lowercases_is_not_compared_with_one_that_does_not(
+    tmp_path: Path, table: str, using: str
+) -> None:
     """The table looked dropped (breaking) and added (safe), exit 0, though its
-    policy had been opened to everyone."""
-    base = _saved(tmp_path / "b.json", _orders("заказы", "арендатор", "id = 1", folds=True))
-    head = _saved(tmp_path / "h.json", _orders("Заказы", "Арендатор", "true", folds=False))
-    for command in (["diff", base, head], ["diff", head, base], ["pr", base, head]):
+    policy had been opened to everyone. `--apply` found no such policy to drop."""
+    base = _saved(tmp_path / "b.json", _orders(table, "p", using, folds=True))
+    head = _saved(tmp_path / "h.json", _orders(table, "p", "true", folds=False))
+    script = tmp_path / "m.sql"
+    script.write_text("DROP POLICY IF EXISTS p ON Заказы;", encoding="utf-8")
+    for command in (["diff", base, head], ["diff", head, base], ["pr", base, head],
+                    ["diff", base, "--apply", str(script)]):
         result = CliRunner().invoke(main, command)
         assert result.exit_code == 2, (command, result.output)
         assert "Cannot compare these" in result.output
 
 
-def test_a_rename_that_changes_case_is_still_compared(tmp_path: Path) -> None:
-    base = _saved(tmp_path / "b.json", _orders("заказы", "p", "id = 1", folds=False))
-    head = _saved(tmp_path / "h.json", _orders("Заказы", "p", "id = 1", folds=False))
-    assert CliRunner().invoke(main, ["diff", base, head]).exit_code == 0
-
-
-@pytest.mark.parametrize(
-    "migration",
-    [
-        "DROP POLICY IF EXISTS Арендатор ON заказы;",
-        "ALTER TABLE IF EXISTS Заказы DISABLE ROW LEVEL SECURITY;",
-        "DO $$ BEGIN DROP POLICY IF EXISTS Арендатор ON заказы; END $$;",
-        "DO $$ BEGIN EXECUTE 'DROP POLICY IF EXISTS Арендатор ON заказы'; END $$;",
-    ],
-)
-def test_diff_apply_refuses_a_name_the_base_server_lowercases(
-    tmp_path: Path, migration: str
-) -> None:
-    """The UTF8 database found no such policy to drop: "no changes", exit 0."""
-    base = _saved(tmp_path / "b.json", _orders("заказы", "арендатор", "id = 1", folds=True))
+def test_ascii_names_are_compared_whatever_the_servers(tmp_path: Path) -> None:
+    base = _saved(tmp_path / "b.json", _orders("orders", "p", "id = 1", folds=True))
+    head = _saved(tmp_path / "h.json", _orders("orders", "p", "true", folds=False))
     script = tmp_path / "m.sql"
-    script.write_text(migration, encoding="utf-8")
-    result = CliRunner().invoke(main, ["diff", base, "--apply", str(script)])
-    assert result.exit_code == 2, result.output
-    assert "Write it in lowercase there" in result.output
+    script.write_text("DROP POLICY p ON orders; -- Заказы", encoding="utf-8")
+    for rest in ([head], ["--apply", str(script)]):
+        result = CliRunner().invoke(main, ["diff", base, *rest])
+        assert result.exit_code == 1, result.output
+        assert "DANGEROUS" in result.output
 
 
-def test_diff_apply_runs_a_migration_in_lowercase(tmp_path: Path) -> None:
-    base = _saved(tmp_path / "b.json", _orders("заказы", "арендатор", "id = 1", folds=True))
-    script = tmp_path / "m.sql"
-    script.write_text(
-        "-- Заказы без арендатора\n"
-        "COMMENT ON TABLE заказы IS 'Заказы';\n"
-        "DROP POLICY IF EXISTS арендатор ON заказы;",
-        encoding="utf-8",
-    )
-    result = CliRunner().invoke(main, ["diff", base, "--apply", str(script)])
+@pytest.mark.parametrize("folds", [True, False])
+def test_two_alike_servers_are_compared(tmp_path: Path, folds: bool) -> None:
+    base = _saved(tmp_path / "b.json", _orders("заказы", "p", "id = 1", folds=folds))
+    head = _saved(tmp_path / "h.json", _orders("заказы", "p", "true", folds=folds))
+    result = CliRunner().invoke(main, ["diff", base, head])
     assert result.exit_code == 1, result.output
     assert "DANGEROUS" in result.output
 
 
+def test_a_utf8_snapshot_may_hold_a_long_name_in_a_body(
+    pg_url: str, pg_conn, tmp_path: Path
+) -> None:
+    """Postgres cuts it there as pglast does, and keeps the body as typed."""
+    pg_conn.execute("CREATE TABLE orders (id int)")
+    pg_conn.execute(
+        "CREATE FUNCTION report() RETURNS SETOF int LANGUAGE sql SECURITY DEFINER "
+        f"SET search_path = public, pg_temp AS 'SELECT id AS \"{_LONG}\" FROM orders'"
+    )
+    snap = str(tmp_path / "s.json")
+    CliRunner().invoke(main, ["snapshot", "-o", snap, "--database-url", pg_url])
+    assert _LONG in Path(snap).read_text(encoding="utf-8")
+    assert CliRunner().invoke(main, ["diff", snap, snap]).exit_code == 0
+    assert CliRunner().invoke(main, ["lint", "--snapshot", snap]).exit_code in (0, 1)
+
+
 def test_names_are_found_however_they_are_written() -> None:
-    names = pgrls.introspect._names_in
+    names = pgrls.introspect.non_ascii_names
     assert names("SELECT 'имя' /* имя */ -- имя") == set()
     assert names('SELECT Имя, "a""ж" FROM t') == {"Имя", 'a"ж'}
     assert names('SELECT U&"\\0434\\+000435\\\\"') == {"де\\"}
@@ -303,6 +311,7 @@ def test_names_are_found_however_they_are_written() -> None:
     assert len(names('SELECT U&"\\+110000"')) == 1  # no such character: no crash
     # The two tags are as long as each other, and the inner one is not closed.
     assert names("a := $ж$ x $я$ y $ж$; SELECT Имя") == {"Имя"}
+    assert names("$a$ x $ж$ y $a$; SELECT Имя") == {"Имя"}
     assert names("a := $——$ x $№№$ y $——$; SELECT Имя") == {"Имя"}
 
 

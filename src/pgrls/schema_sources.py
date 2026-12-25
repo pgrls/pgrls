@@ -321,7 +321,7 @@ def _schema_from_snapshot(
         ) from exc
 
     try:
-        refuse_long_names(schema, f"The snapshot {snapshot_path!r}")
+        refuse_long_names(schema, f"The snapshot {snapshot_path!r}", bodies=False)
     except ValueError as exc:
         raise SchemaSourceError("bad_sql", str(exc)) from exc
 

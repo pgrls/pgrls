@@ -2161,7 +2161,7 @@ def _tokens(sql: str) -> list[tuple[str, int, int]]:
     # `_`, or in the tag of a dollar quote one of its own, to keep tags apart.
     # Not a letter that starts a string, as in E'' or U&''.
     in_tags = "".join(_TAG.findall(sql))
-    letters = iter("acdfghijklmopqrstvwyzACDFGHIJKLMOPQRSTVWYZ")
+    letters = (c for c in "acdfghijklmopqrstvwyzACDFGHIJKLMOPQRSTVWYZ" if c not in in_tags)
     stand_in = dict(zip(sorted(set(re.findall(_NON_ASCII, in_tags))), letters))
     masked = re.sub(_NON_ASCII, lambda m: stand_in.get(m[0], "_"), sql)
     try:
@@ -2172,39 +2172,16 @@ def _tokens(sql: str) -> list[tuple[str, int, int]]:
 
 _NON_ASCII = r"[^\x00-\x7f]"
 _TAG = re.compile(r"\$(?=((?:[A-Za-z_]|[^\x00-\x7f])(?:\w|[^\x00-\x7f])*)\$)")
-_COMMENTS = frozenset(("SQL_COMMENT", "C_COMMENT"))
-_CONSTANTS = frozenset(("SCONST", "USCONST", "BCONST", "XCONST"))
+_NOT_A_NAME = frozenset(
+    ("SCONST", "USCONST", "BCONST", "XCONST", "SQL_COMMENT", "C_COMMENT")
+)
 
 
 def _name_spans(sql: str) -> list[tuple[int, int]]:
     """Where `sql` holds names (keywords included), quoted or not."""
     return [
-        (start, end)
-        for kind, start, end in _tokens(sql)
-        if kind not in _COMMENTS and kind not in _CONSTANTS
+        (start, end) for kind, start, end in _tokens(sql) if kind not in _NOT_A_NAME
     ]
-
-
-def unquoted_names(sql: str) -> set[str]:
-    """The unquoted names (keywords included) in `sql`, and in the code it
-    holds as text: a `DO` or function body, or a statement for `EXECUTE`."""
-    names: set[str] = set()
-    for kind, start, end in _tokens(sql):
-        text = sql[start:end]
-        if kind not in _COMMENTS and kind not in _CONSTANTS:
-            if not text.endswith('"'):
-                names.add(text)
-        elif kind == "SCONST" and text.startswith("$"):
-            tag = text.index("$", 1) + 1
-            names |= unquoted_names(text[tag:-tag])
-        elif kind == "SCONST" and text.startswith("'"):
-            code = text[1:-1].replace("''", "'")
-            try:
-                pglast.parse_sql(code)
-            except pglast.parser.ParseError:
-                continue  # some other text
-            names |= unquoted_names(code)
-    return names
 
 
 def fold_names(sql: str, folded: dict[int, str]) -> str:
@@ -2220,7 +2197,7 @@ def fold_names(sql: str, folded: dict[int, str]) -> str:
     return "".join([*out, sql[last:]])
 
 
-def _names_in(sql: str) -> set[str]:
+def non_ascii_names(sql: str) -> set[str]:
     """The names in `sql` that are not ASCII, without their quotes."""
     names = set()
     if not sql.isascii() or 'U&"' in sql.upper():
@@ -2245,10 +2222,13 @@ def _names_in(sql: str) -> set[str]:
 _UESCAPE = re.compile(r"\s*UESCAPE\s*'(.)'", re.IGNORECASE)
 
 
-def refuse_long_names(schema: Schema, source: str) -> None:
+def refuse_long_names(schema: Schema, source: str, *, bodies: bool) -> None:
     """Postgres cuts a name at 63 bytes of the server's encoding, pglast and a
     UTF8 server at 63 of UTF8. A name in between is legal where it comes from,
-    and is another name in the SQL pgrls parses or in a UTF8 copy."""
+    and is another name in the SQL pgrls parses or in a UTF8 copy.
+
+    `bodies`: look in function bodies too. They are kept as typed, so on a UTF8
+    server they can hold such a name, which it cuts as pglast does."""
     names: set[str | None] = set()
     texts: list[str | None] = []
     for table in schema.tables:
@@ -2272,14 +2252,15 @@ def refuse_long_names(schema: Schema, source: str) -> None:
         texts.append(rule.definition)
     for f in schema.security_definer_functions:
         names |= {f.schema_name, f.function_name}
-        texts += [f.signature, f.definition]
+        texts += [f.signature, f.definition if bodies else None]
     functions: tuple[SecdefFunction | ImmutableFunction | UserFunction, ...] = (
         *schema.security_definer_functions,
         *schema.immutable_functions,
         *(schema.user_functions or ()),
     )
-    texts += [f.body for f in functions if f.language in ("sql", "plpgsql")]
-    names = names.union(*(_names_in(text) for text in texts if text))
+    if bodies:
+        texts += [f.body for f in functions if f.language in ("sql", "plpgsql")]
+    names = names.union(*(non_ascii_names(text) for text in texts if text))
     long = sorted(n for n in names if n and len(n.encode(errors="replace")) > 63)
     if long:
         shown = ", ".join(map(repr, long[:3]))
@@ -2333,7 +2314,7 @@ def introspect(conn: psycopg.Connection, schemas: list[str]) -> Schema:
     schema = _introspect(conn, schemas)
     encoding = conn.info.parameter_status("server_encoding")
     if encoding not in ("UTF8", "SQL_ASCII"):
-        refuse_long_names(schema, f"This database, encoded in {encoding},")
+        refuse_long_names(schema, f"This database, encoded in {encoding},", bodies=True)
     folded = folded_letters(conn)
     return _with_names_folded(schema, folded) if folded else schema
 

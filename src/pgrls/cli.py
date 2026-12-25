@@ -74,7 +74,7 @@ from pgrls.history import (
     load_snapshots,
 )
 from pgrls.history import render as render_history
-from pgrls.introspect import introspect, refuse_long_names, unquoted_names
+from pgrls.introspect import introspect, non_ascii_names, refuse_long_names
 from pgrls.model import Schema
 from pgrls.matrix import MATRIX_FORMATS, build_matrix, introspect_for_matrix
 from pgrls.matrix import render as render_matrix
@@ -2700,7 +2700,7 @@ def _resolve_diff_source(arg: str, *, schemas: list[str]) -> Schema:
                 f"{arg!r}: not a valid pgrls snapshot — {exc}"
             ) from exc
         try:
-            refuse_long_names(schema, f"The snapshot {arg!r}")
+            refuse_long_names(schema, f"The snapshot {arg!r}", bodies=False)
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         return schema
@@ -2711,37 +2711,27 @@ def _resolve_diff_source(arg: str, *, schemas: list[str]) -> Schema:
     )
 
 
-def _names_compared(schema: Schema) -> set[str]:
+def _refuse_if_one_side_lowercases(base: Schema, head: Schema) -> None:
+    """One DDL gives other names on a server with `folds_non_ascii` than on one
+    without. A table then looks dropped and added, which hides what happened to
+    its policies."""
+    if base.folds_non_ascii == head.folds_non_ascii:
+        return
     names: set[str] = set()
-    for t in schema.tables:
+    for t in (*base.tables, *head.tables):
         names |= {t.schema, t.name, *t.columns, *(g.role for g in t.grants)}
         for policy in t.policies:
             names |= {policy.name, *policy.roles}
-    return names
-
-
-def _folded(name: str) -> str:
-    """`name` as a server with `folds_non_ascii` reads it without quotes."""
-    # One letter for one: Python lowercases a Turkish dotted I to two.
-    return "".join(c.lower()[0] for c in name)
-
-
-def _refuse_names_one_side_lowercased(base: Schema, head: Schema) -> None:
-    """One DDL gives two names on two such servers. The table then looks dropped
-    and added, which hides what happened to its policies."""
-    if base.folds_non_ascii == head.folds_non_ascii:
-        return
-    ours, theirs = _names_compared(base), _names_compared(head)
-    lowercased = {_folded(name): name for name in theirs - ours}
-    for name in sorted(ours - theirs):
-        other = lowercased.get(_folded(name))
-        if other is not None and not (name.isascii() and other.isascii()):
-            raise ToolError(
-                f"Cannot compare these: one has {name!r} and the other {other!r}. "
-                "One server lowercases non-ASCII letters of unquoted names and "
-                "the other does not. Compare two databases with the same encoding "
-                "and locale."
-            )
+            for clause in (policy.using_sql, policy.with_check_sql):
+                names |= non_ascii_names(clause or "")
+    if found := sorted(name for name in names if not name.isascii()):
+        raise ToolError(
+            f"Cannot compare these: they use non-ASCII names ({found[0]!r}), and "
+            "only one of the two servers lowercases such letters in unquoted "
+            "names, so the same SQL can give two different names. Compare two "
+            "databases with the same encoding and locale. (`--apply` tries the "
+            "migration in a UTF8 database, which does not lowercase them.)"
+        )
 
 
 def _apply_migration_for_diff(
@@ -2796,15 +2786,6 @@ def _apply_migration_for_diff(
         raise ToolError(str(exc)) from exc
 
     migration_sql = Path(migration_path).read_text(encoding="utf-8")
-    if base_schema.folds_non_ascii:
-        known = _names_compared(base_schema)
-        for name in sorted(unquoted_names(migration_sql) - known):
-            if not name.isascii() and _folded(name) in known:
-                raise ToolError(
-                    f"--apply: the base's server reads {name} in {migration_path!r} "
-                    f"as {_folded(name)}, and the UTF8 database the migration is "
-                    "tried in would not. Write it in lowercase there."
-                )
 
     # Phase 3 (v0.5.1) — auto-detect extensions named in the
     # migration's CREATE EXTENSION statements; deduplicate against
@@ -3274,6 +3255,7 @@ def diff(
     base_schema = _resolve_diff_source(base, schemas=schema_list)
 
     if migration_path is not None:
+        _refuse_if_one_side_lowercases(base_schema, Schema(tables=(), views=()))
         # --apply path: spin up testcontainer, restore base via
         # Schema.to_sql(), apply migration, introspect → head.
         head_schema = _apply_migration_for_diff(
@@ -3294,7 +3276,7 @@ def diff(
     else:
         assert head is not None  # guaranteed by the fallback chain above
         head_schema = _resolve_diff_source(head, schemas=schema_list)
-        _refuse_names_one_side_lowercased(base_schema, head_schema)
+        _refuse_if_one_side_lowercases(base_schema, head_schema)
 
     changes = diff_schemas(
         base_schema,
@@ -3530,7 +3512,7 @@ def pr(
     # otherwise every predicate rule (SEC004, SEC038, PERF001, …) silently
     # no-ops and a real leak in the head would false-PASS. No-op for a URL head.
     head_schema = reparse_policy_asts(_resolve_diff_source(head, schemas=schema_list))
-    _refuse_names_one_side_lowercased(base_schema, head_schema)
+    _refuse_if_one_side_lowercases(base_schema, head_schema)
 
     # Lint the head. A head built offline from DDL (`snapshot --sql-file`)
     # can't be trusted for catalog-dependent rules — their inputs (indexes,
@@ -4929,7 +4911,7 @@ def verify(
         base_schema = reparse_policy_asts(
             _resolve_diff_source(against, schemas=schema_list)
         )
-        _refuse_names_one_side_lowercased(base_schema, schema)
+        _refuse_if_one_side_lowercases(base_schema, schema)
         if mode == "escalation":
             # A pre-v27 baseline never captured SECURITY DEFINER `SET` clauses;
             # read that as "no SET clause" so the gate reports the leaks THIS
