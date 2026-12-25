@@ -85,12 +85,13 @@ from __future__ import annotations
 import functools
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from pgrls.diff._z3_compare import (
     _DEFAULT_AUTH_FUNCTIONS,
     prove_anon_isolation,
+    prove_anon_session,
     prove_cross_tenant_isolation,
 )
 from pgrls._pg_catalog_functions import SQL_RUNNING_BUILTINS
@@ -112,7 +113,8 @@ Verdict = Literal["isolated", "leak", "unverified"]
 # anonymous session — JWT-less, or the Supabase anon-key caller whose
 # `auth.role()` is 'anon' — read any row? `cross-tenant`: can a session
 # authenticated as one tenant read a *different* tenant's row? `write`: can such
-# a session *write* (INSERT/UPDATE/DELETE) another tenant's row? They are
+# a session *write* (INSERT/UPDATE/DELETE) another tenant's row?
+# `anon-write`: can an anonymous session insert, change or delete ANY row? They are
 # complementary — the inverted `auth.uid() IS NULL OR …` policy leaks to anon
 # but correctly scopes authenticated tenants, so it is a leak in `anon` mode
 # and isolated in `cross-tenant` mode.
@@ -123,7 +125,9 @@ Verdict = Literal["isolated", "leak", "unverified"]
 # uncaptured" state — opaque but definitely non-null.
 GucState = dict[str, str | None]
 
-Mode = Literal["anon", "cross-tenant", "write", "escalation", "reachability"]
+Mode = Literal[
+    "anon", "cross-tenant", "write", "anon-write", "escalation", "reachability"
+]
 
 # `write` reuses the cross-tenant prover verbatim — write-isolation is the same
 # satisfiability question (`is_true ∧ column != session_tenant` SAT?), just
@@ -193,6 +197,7 @@ _NO_READ_DETAIL = {
     "anon": "no anonymous read",
     "cross-tenant": "no cross-tenant read",
     "write": "no cross-tenant write",
+    "anon-write": "no anonymous write",
     "escalation": "no reachable owner bypass",
 }
 
@@ -202,6 +207,7 @@ _NO_PERMISSIVE_DETAIL = {
     "anon": "no permissive read policy — RLS default-denies",
     "cross-tenant": "no permissive read policy — RLS default-denies",
     "write": "no permissive write policy — RLS default-denies writes",
+    "anon-write": "no permissive write policy — RLS default-denies writes",
 }
 
 
@@ -334,6 +340,7 @@ _SARIF_RULE_ID: dict[Mode, str] = {
     "anon": "pgrls-anon-isolation",
     "cross-tenant": "pgrls-cross-tenant-isolation",
     "write": "pgrls-write-isolation",
+    "anon-write": "pgrls-anon-write-isolation",
     "escalation": "pgrls-escalation-isolation",
     "reachability": "pgrls-view-reachability-isolation",
 }
@@ -341,6 +348,7 @@ _SARIF_RULE_TITLE: dict[Mode, str] = {
     "anon": "Anonymous read-isolation proof",
     "cross-tenant": "Cross-tenant read-isolation proof",
     "write": "Cross-tenant write-isolation proof",
+    "anon-write": "Anonymous write-isolation proof",
     "escalation": "Reachable RLS-bypass escalation proof",
     "reachability": "View-mediated anonymous-read isolation proof",
 }
@@ -354,6 +362,7 @@ class PolicyProof:
     verdict: Verdict
     witness: dict[str, object] | None  # leak only: row, or {} = "all rows"
     reason: str | None  # unverified only: why no claim was made
+    command: str | None = None  # anon-write only: INSERT / UPDATE / DELETE
 
 
 @dataclass(frozen=True)
@@ -443,23 +452,37 @@ def diff_verifications(
     # `reachability` emits one verdict per (view, table) DOOR, so keying on
     # the table name alone kept only the last door — and a change that closed
     # one door while opening another was then classified "pre-existing"
-    # instead of new, which would not fail the gate.
-    def key(v: Verification, t: TableVerdict) -> tuple[str, ...]:
-        if v.mode == "reachability" and t.proofs:
-            return (t.qualified_name, t.proofs[0].policy)
-        return (t.qualified_name,)
+    # instead of new, which would not fail the gate. `anon-write` is split per
+    # command for the same reason: a contact form known to take anonymous
+    # INSERTs must still fail when it starts to take DELETEs.
+    def keyed(v: Verification) -> list[tuple[tuple[str, ...], TableVerdict]]:
+        if v.mode == "anon-write":
+            return [
+                ((t.qualified_name, command), _for_command(t, command))
+                for t in v.tables
+                for command in _WRITE_OPERATIONS
+            ]
+        return [
+            (
+                (t.qualified_name, t.proofs[0].policy)
+                if v.mode == "reachability" and t.proofs
+                else (t.qualified_name,),
+                t,
+            )
+            for t in v.tables
+        ]
 
-    base_by = {key(base, t): t for t in base.tables}
+    base_by = dict(keyed(base))
     graded = base if base_policies is None else base_policies
-    graded_by = {key(graded, t): t for t in graded.tables}
-    head_by = {key(head, t): t for t in head.tables}
+    graded_by = dict(keyed(graded))
+    head_by = dict(keyed(head))
     new_leaks: list[TableVerdict] = []
     preexisting: list[TableVerdict] = []
     new_unverified: list[TableVerdict] = []
-    for t in head.tables:
-        b = base_by.get(key(head, t))
+    for k, t in keyed(head):
+        b = base_by.get(k)
         if t.verdict == "leak":
-            g = graded_by.get(key(head, t))
+            g = graded_by.get(k)
             if g is None or g.verdict == "isolated":
                 new_leaks.append(t)
             else:  # base leaked or was unverifiable → not caused by this change
@@ -469,7 +492,7 @@ def diff_verifications(
     fixed = tuple(
         sorted(
             {
-                k[0]
+                f"{k[0]} ({k[1]})" if head.mode == "anon-write" else k[0]
                 for k, b in base_by.items()
                 if b.verdict == "leak"
                 and (k not in head_by or head_by[k].verdict == "isolated")
@@ -684,6 +707,9 @@ def build_verification(
     defaults before calling this, which is why the *flag* extends rather than
     replaces.) Tables are sorted by qualified name for deterministic output.
 
+    ``anon-write`` proves no *unauthenticated* session can write any row. It
+    walks the policies once per command (`build_anon_write`).
+
     ``escalation`` and ``reachability`` are different shapes — they compose an
     existing verdict (cross-tenant / anon respectively) with a reachability
     graph rather than walking policies directly — so they are dispatched to
@@ -701,6 +727,10 @@ def build_verification(
         )
     if mode == "reachability":
         return build_reachability(
+            schema, auth_functions=auth_functions, anon_roles=anon_roles
+        )
+    if mode == "anon-write":
+        return build_anon_write(
             schema, auth_functions=auth_functions, anon_roles=anon_roles
         )
     prove = _PROVERS[mode]
@@ -752,21 +782,7 @@ def build_verification(
         if mode == "anon" and _anon_session_exempt(
             schema, table, resolved_anon_roles
         ):
-            exempt_by = ", ".join(
-                sorted(_anon_exempting_roles(schema, table, resolved_anon_roles))
-            ) or ", ".join(sorted(resolved_anon_roles - {"PUBLIC"}))
-            tables.append(
-                TableVerdict(
-                    table.qualified_name,
-                    "leak",
-                    "the anonymous session is exempt from this table's RLS "
-                    f"({exempt_by} holds BYPASSRLS, or the privileges of owner "
-                    f"{table.owner} on a table without FORCE ROW LEVEL "
-                    "SECURITY) — the policies are never consulted; see "
-                    "verify --mode escalation and SEC048",
-                    (PolicyProof(f"role:{exempt_by}", "leak", {}, None),),
-                )
-            )
+            tables.append(_anon_exempt_verdict(schema, table, resolved_anon_roles))
             continue
         # The same question for a TENANT session. `anon` refuses to reason
         # about a predicate the session never reaches; cross-tenant / write
@@ -943,6 +959,259 @@ def build_verification(
     return Verification(tuple(tables), mode)
 
 
+def _anon_exempt_verdict(
+    schema: Schema, table: Any, anon_roles: set[str]
+) -> TableVerdict:
+    """The leak of a table whose RLS the anonymous session skips."""
+    exempt_by = ", ".join(
+        sorted(_anon_exempting_roles(schema, table, anon_roles))
+    ) or ", ".join(sorted(anon_roles - {"PUBLIC"}))
+    return TableVerdict(
+        table.qualified_name,
+        "leak",
+        "the anonymous session is exempt from this table's RLS "
+        f"({exempt_by} holds BYPASSRLS, or the privileges of owner "
+        f"{table.owner} on a table without FORCE ROW LEVEL "
+        "SECURITY) — the policies are never consulted; see "
+        "verify --mode escalation and SEC048",
+        (PolicyProof(f"role:{exempt_by}", "leak", {}, None),),
+    )
+
+
+_WRITE_OPERATIONS = ("INSERT", "UPDATE", "DELETE")
+
+# Which of a policy's two checks a command must pass: the one on the EXISTING
+# row it changes or removes, the one on the NEW row it leaves behind.
+_OPERATION_SIDES = {
+    "INSERT": ("new",),
+    "UPDATE": ("existing", "new"),
+    "DELETE": ("existing",),
+}
+
+
+@dataclass(frozen=True)
+class _Side:
+    """One policy's check on one side of a command: a result per anonymous
+    session, all in the same session order."""
+
+    policy: str
+    results: tuple[tuple[str, dict[str, object] | None], ...]
+    reason: str
+
+
+def _side_clause(policy: Policy, side: str) -> tuple[bool, Any]:
+    """``(present, ast)`` of the clause that checks `side`'s row. Measured on
+    PG17: an absent one admits nothing in a permissive policy and blocks
+    nothing in a restrictive one. Present with no AST means it did not parse."""
+    if side == "existing":
+        return policy.using_sql is not None, policy.using_ast
+    if policy.with_check_sql is not None:
+        return True, policy.with_check_ast
+    if policy.command in ("ALL", "UPDATE"):  # USING doubles as the check
+        return policy.using_sql is not None, policy.using_ast
+    return False, None
+
+
+def _anon_write_side(
+    schema: Schema,
+    policy: Policy,
+    side: str,
+    floors: list[Policy],
+    anon_roles: set[str],
+    prove: Callable[[Any], tuple[tuple[str, dict[str, object] | None], ...]],
+    sessions: int,
+) -> _Side:
+    def same(verdict: str, reason: str = "") -> _Side:
+        return _Side(policy.name, ((verdict, None),) * sessions, reason)
+
+    present, ast = _side_clause(policy, side)
+    reach = _anon_policy_reachability(schema, policy, anon_roles)
+    if not present or reach == "unreachable":
+        return same("isolated")
+    if ast is None:
+        return same("unverified", "write-check not available")
+    results = prove(ast)
+    reason = "write-check outside the decidable fragment"
+    if all(v == "isolated" for v, _ in results):
+        return _Side(policy.name, results, "")
+    if reach == "unknown":
+        return same(
+            "unverified",
+            "the role-membership graph was not captured — cannot decide whether "
+            "an anonymous session reaches this policy's role(s) "
+            f"({', '.join(sorted(policy.roles))}); re-run against a live database",
+        )
+    clauses = [
+        clause
+        for clause in (
+            _side_clause(f, side) for f in floors if _floor_applies(policy, f, "anon")
+        )
+        if clause[0]
+    ]
+    if clauses:
+        floored: tuple[tuple[str, dict[str, object] | None], ...]
+        if any(clause is None for _, clause in clauses):
+            floored = (("unverified", None),) * sessions
+        else:
+            floored = prove(_compose_with_floor(ast, [c for _, c in clauses]))
+        # A floor only narrows: what is isolated without it stays so.
+        results = tuple(
+            bare if bare[0] == "isolated" else both
+            for bare, both in zip(results, floored, strict=True)
+        )
+        reason = "restrictive write floor predicate could not be modeled"
+    return _Side(policy.name, results, reason)
+
+
+def _anon_write_proofs(
+    operation: str, sides: dict[str, list[_Side]], sessions: int
+) -> list[PolicyProof]:
+    """One proof per policy for `operation`.
+
+    Permissive policies are OR-ed on each side separately, so an UPDATE may
+    pass the existing-row check of one policy and the new-row check of another
+    (measured on PG17). It goes through when, in ONE session, some policy
+    admits on every side; a policy leaks when it is part of that."""
+    names = [s.policy for s in next(iter(sides.values()))]
+    proofs: list[PolicyProof] = []
+    for name in names:
+        verdict: Verdict = "isolated"
+        witness: dict[str, object] | None = None
+        reason: str | None = None
+        for i in range(sessions):
+            open_ = {
+                side: [e for e in entries if e.results[i][0] == "leak"]
+                for side, entries in sides.items()
+            }
+            maybe = {
+                side: [e for e in entries if e.results[i][0] != "isolated"]
+                for side, entries in sides.items()
+            }
+            if not all(maybe.values()):
+                continue  # some side admits nothing: the command fails
+            if all(open_.values()) and any(
+                e.policy == name for entries in open_.values() for e in entries
+            ):
+                # The row the command starts from, by this policy if it can.
+                first = next(iter(open_.values()))
+                entry = next((e for e in first if e.policy == name), first[0])
+                verdict, witness, reason = "leak", entry.results[i][1], None
+                break
+            mine = [
+                e for entries in maybe.values() for e in entries if e.policy == name
+            ]
+            if mine:
+                undecided = [
+                    e
+                    for entries in maybe.values()
+                    for e in entries
+                    if e.results[i][0] == "unverified"
+                ]
+                verdict = "unverified"
+                reason = next(
+                    (e for e in undecided if e.policy == name), undecided[0]
+                ).reason
+        proofs.append(PolicyProof(name, verdict, witness, reason, operation))
+    return proofs
+
+
+def build_anon_write(
+    schema: Schema,
+    *,
+    auth_functions: set[str] | None = None,
+    anon_roles: set[str] | None = None,
+) -> Verification:
+    """Prove that no unauthenticated session can insert, change or delete a row.
+
+    The anonymous sessions are the ones ``anon`` mode models. A command needs
+    no SELECT policy — a bare ``DELETE FROM t`` reads no column — so read
+    isolation says nothing here. Judged on policies alone, as in ``anon``
+    mode: a missing table privilege is a note, not a proof."""
+    roles = anon_roles if anon_roles else {"anon", "PUBLIC"}
+    sessions = [
+        (state, anon_jwt)
+        for state in _anon_set_gucs(schema, anon_roles)
+        for anon_jwt in (False, True)
+    ]
+
+    def prove(ast: Any) -> tuple[tuple[str, dict[str, object] | None], ...]:
+        return tuple(
+            prove_anon_session(ast, auth_functions, anon_jwt=jwt, set_gucs=state)
+            for state, jwt in sessions
+        )
+
+    tables: list[TableVerdict] = []
+    for table in sorted(schema.tables, key=lambda t: t.qualified_name):
+        if not table.rls_enabled:
+            continue
+        if _anon_session_exempt(schema, table, roles):
+            tables.append(_anon_exempt_verdict(schema, table, roles))
+            continue
+        proofs: list[PolicyProof] = []
+        for operation in _WRITE_OPERATIONS:
+            relevant = [p for p in table.policies if p.command in ("ALL", operation)]
+            permissive = [p for p in relevant if p.permissive]
+            floors = [p for p in relevant if not p.permissive]
+            if permissive:
+                sides = {
+                    side: [
+                        _anon_write_side(
+                            schema, p, side, floors, roles, prove, len(sessions)
+                        )
+                        for p in permissive
+                    ]
+                    for side in _OPERATION_SIDES[operation]
+                }
+                proofs += _anon_write_proofs(operation, sides, len(sessions))
+        tables.append(
+            TableVerdict(
+                table.qualified_name,
+                _rollup(proofs),
+                _anon_write_note(schema, table, proofs, roles),
+                tuple(proofs),
+            )
+        )
+    return Verification(tuple(tables), "anon-write")
+
+
+def _anon_write_note(
+    schema: Schema, table: Any, proofs: list[PolicyProof], anon_roles: set[str]
+) -> str | None:
+    if not proofs:
+        return _NO_PERMISSIVE_DETAIL["anon-write"]
+    leaking = [
+        c
+        for c in _WRITE_OPERATIONS
+        if any(p.command == c and p.verdict == "leak" for p in proofs)
+    ]
+    notes: list[str] = []
+    if leaking == ["INSERT"] and not any(p.verdict == "unverified" for p in proofs):
+        notes.append("insert-only: no existing row can be changed or deleted")
+    # Without the membership graph a grant held through a group is not visible.
+    if schema.role_memberships is not None:
+        lacking = [c for c in leaking if not _anon_holds(schema, table, anon_roles, c)]
+        if lacking:
+            notes.append(
+                f"no anonymous role holds the {', '.join(lacking)} privilege on "
+                "the table today, so only the missing GRANT stops it"
+            )
+    return "; ".join(notes) or None
+
+
+def _for_command(t: TableVerdict, command: str) -> TableVerdict:
+    """`t` narrowed to one command. A proof with no command (an exempt role)
+    covers them all, and then so does the note."""
+    whole = any(p.command is None for p in t.proofs)
+    proofs = tuple(
+        replace(p, command=command)
+        for p in t.proofs
+        if p.command in (None, command)
+    )
+    return TableVerdict(
+        t.qualified_name, _rollup(list(proofs)), t.note if whole else None, proofs
+    )
+
+
 def build_escalation(
     schema: Schema,
     *,
@@ -1110,20 +1379,34 @@ def _anon_priv_closure(schema: Schema, anon_roles: set[str]) -> frozenset[str] |
 def _anon_holds_select(
     schema: Schema, rel: Any, anon_roles: set[str], *, table_level_only: bool = False
 ) -> bool:
-    """Can the anonymous session `SELECT` from `rel` on its own privileges?
+    """Can the anonymous session `SELECT` from `rel` on its own privileges?"""
+    return _anon_holds(
+        schema, rel, anon_roles, "SELECT", table_level_only=table_level_only
+    )
 
-    Ownership, `pg_read_all_data` and an INHERIT-inherited grant all confer
-    read with no direct grant of their own. `table_level_only` asks the
+
+def _anon_holds(
+    schema: Schema,
+    rel: Any,
+    anon_roles: set[str],
+    privilege: str,
+    *,
+    table_level_only: bool = False,
+) -> bool:
+    """Does the anonymous session hold `privilege` on `rel`?
+
+    Ownership, `pg_read_all_data` / `pg_write_all_data` and an INHERIT-inherited grant all confer
+    it with no direct grant of their own. `table_level_only` asks the
     stronger question the reachability cede needs — whether the WHOLE row is
     readable — since a column-level `GRANT SELECT (id)` opens a view without
     exposing the secret column a definer view hands over.
     """
-    grantees = {g.role for g in rel.grants if "SELECT" in g.privileges}
+    grantees = {g.role for g in rel.grants if privilege in g.privileges}
     if not table_level_only:
         grantees |= {
             cg.role
             for cg in getattr(rel, "column_grants", ())
-            if "SELECT" in cg.privileges
+            if privilege in cg.privileges
         }
     if "PUBLIC" in grantees or grantees & anon_roles:
         return True
@@ -1134,7 +1417,7 @@ def _anon_holds_select(
         return False
     if getattr(rel, "owner", None) and rel.owner in closure:
         return True
-    if "pg_read_all_data" in closure:
+    if f"pg_{'read' if privilege == 'SELECT' else 'write'}_all_data" in closure:
         return True
     return bool(grantees & closure)
 
@@ -2741,6 +3024,42 @@ def _witness_phrase(witness: dict[str, object] | None, mode: Mode = "anon") -> s
     return f"a row with {pairs} is anonymously readable"
 
 
+_ANON_WRITE_VERB = {
+    "INSERT": "inserted",
+    "UPDATE": "updated",
+    "DELETE": "deleted",
+    None: "inserted, updated or deleted",
+}
+
+
+def _anon_write_detail(t: TableVerdict) -> str:
+    """Every command that leaks or is undecided, not only the first."""
+    parts: list[str] = []
+    for command in (None, *_WRITE_OPERATIONS):
+        proofs = [p for p in t.proofs if p.command == command]
+        leak = next((p for p in proofs if p.verdict == "leak"), None)
+        verb = _ANON_WRITE_VERB[command]
+        if leak is not None:
+            if leak.witness is None:
+                parts.append(
+                    f"some rows can be anonymously {verb} (conditional — no single "
+                    "row characterizes them)"
+                )
+            elif not leak.witness:
+                parts.append(f"any row can be anonymously {verb}")
+            else:
+                pairs = ", ".join(
+                    f"{k}={row_value(v)}" for k, v in sorted(leak.witness.items())
+                )
+                parts.append(f"a row with {pairs} can be anonymously {verb}")
+            continue
+        undecided = next((p for p in proofs if p.verdict == "unverified"), None)
+        if undecided is not None:
+            parts.append(f"{command} unverified: {undecided.reason}")
+    detail = "; ".join(parts) or t.note or _NO_READ_DETAIL["anon-write"]
+    return f"{detail} — {t.note}" if parts and t.note else detail
+
+
 def _witness_scope(
     verdict: Verdict, witness: dict[str, object] | None, mode: Mode
 ) -> str | None:
@@ -2778,6 +3097,8 @@ def _summary_line(v: Verification) -> str:
 def _verdict_detail(t: TableVerdict, mode: Mode) -> str:
     """The DETAIL cell for a table verdict — the witness phrase (leak), the
     abstain reason (unverified), or the no-read note (isolated)."""
+    if mode == "anon-write":
+        return _anon_write_detail(t)
     if t.verdict == "leak":
         leak = next((p for p in t.proofs if p.verdict == "leak"), None)
         detail = _witness_phrase(leak.witness if leak else None, mode)
@@ -2835,6 +3156,7 @@ def _table_json(t: TableVerdict, mode: Mode) -> dict[str, object]:
                 "witness": p.witness,
                 "witness_scope": _witness_scope(p.verdict, p.witness, mode),
                 "reason": p.reason,
+                **({"command": p.command} if mode == "anon-write" else {}),
             }
             for p in t.proofs
         ],
@@ -2848,6 +3170,12 @@ def render_json(v: Verification) -> str:
         "tables": [_table_json(t, v.mode) for t in v.tables],
     }
     return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _delta_name(t: TableVerdict) -> str:
+    command = t.proofs[0].command if t.proofs else None
+    name = safe_location(t.qualified_name)
+    return f"{name} ({command})" if command else name
 
 
 def render_delta_text(delta: LeakDelta) -> str:
@@ -2865,15 +3193,13 @@ def render_delta_text(delta: LeakDelta) -> str:
         out.append("No new leaks introduced by this change.")
     out.append("")
     if delta.new_unverified:
-        names = ", ".join(safe_location(t.qualified_name) for t in delta.new_unverified)
+        names = ", ".join(_delta_name(t) for t in delta.new_unverified)
         out.append(
             f"Newly unverified (was proven isolated or absent in the baseline) "
             f"({len(delta.new_unverified)}): {names}"
         )
     if delta.preexisting_leaks:
-        names = ", ".join(
-            safe_location(t.qualified_name) for t in delta.preexisting_leaks
-        )
+        names = ", ".join(_delta_name(t) for t in delta.preexisting_leaks)
         out.append(
             f"Pre-existing leaks, not from this change "
             f"({len(delta.preexisting_leaks)}): {names}"
@@ -2928,8 +3254,8 @@ def render_sarif(v: Verification, *, strict: bool = False) -> str:
       ``schema.table``, message = the table's unverified reason — matching the
       ``--strict`` gate, which *does* fail on UNVERIFIED.
 
-    The prover is one rule per ``--mode`` — the five ids in ``_SARIF_RULE_ID``
-    (anon, cross-tenant, write, escalation, reachability); a strict UNVERIFIED
+    The prover is one rule per ``--mode`` — the six ids in ``_SARIF_RULE_ID``
+    (one per `Mode`); a strict UNVERIFIED
     note reuses the same
     rule id (its `defaultConfiguration.level` stays `error` while the per-result
     `level` is `note` — per-result level always wins, exactly as in lint).
@@ -2949,11 +3275,7 @@ def render_sarif(v: Verification, *, strict: bool = False) -> str:
                     rule_id=rule_id,
                     severity="error",
                     title=title,
-                    message=(
-                        f"{t.qualified_name}: "
-                        + _witness_phrase(leak.witness if leak else None, v.mode)
-                        + (f" — {t.note}" if t.note else "")
-                    ),
+                    message=f"{t.qualified_name}: {_verdict_detail(t, v.mode)}",
                     # Pin the finding to the leaking policy (mirrors lint's
                     # schema.table.policy fullyQualifiedName). Fall back to the
                     # table when no representative leak proof exists (defensive —
@@ -2966,17 +3288,12 @@ def render_sarif(v: Verification, *, strict: bool = False) -> str:
                 )
             )
         elif strict and t.verdict == "unverified":
-            # Same table-level reason render_text surfaces.
-            reason = next(
-                (p.reason for p in t.proofs if p.verdict == "unverified" and p.reason),
-                t.note or "no claim",
-            )
             violations.append(
                 Violation(
                     rule_id=rule_id,
                     severity="info",  # → SARIF `note` (below-warning, lint-consistent)
                     title=title,
-                    message=f"{t.qualified_name}: {reason}",
+                    message=f"{t.qualified_name}: {_verdict_detail(t, v.mode)}",
                     location=t.qualified_name,
                 )
             )

@@ -3203,6 +3203,26 @@ def prove_anon_isolation(
     return ("isolated", None)
 
 
+@_abstains_when_too_deep(("unverified", None))
+def prove_anon_session(
+    using_node: Any,
+    auth_functions: set[str] | None = None,
+    *,
+    anon_jwt: bool,
+    set_gucs: Mapping[str, str | None] | None = None,
+) -> tuple[str, dict[str, object] | None]:
+    """`prove_anon_isolation` for one session, not any. An UPDATE has two
+    checks, and both must admit the SAME session for it to go through."""
+    if not Z3_AVAILABLE:
+        return ("unverified", None)
+    auth = (
+        auth_functions
+        if auth_functions is not None
+        else set(_DEFAULT_AUTH_FUNCTIONS)
+    )
+    return _prove_anon_session(using_node, auth, anon_jwt=anon_jwt, set_gucs=set_gucs)
+
+
 @_abstains_when_too_deep(False)
 def anon_leak_is_total(
     using_node: Any,

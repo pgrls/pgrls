@@ -224,13 +224,15 @@ def verify(
     For every RLS-enabled table, returns one of three honest verdicts per
     policy: ``isolated`` (PROVEN), ``leak`` (with a concrete counterexample
     witness), or ``unverified`` (Z3 can't decide, or there's no single scoping
-    equality). Four threat models via ``mode``:
+    equality). Five threat models via ``mode``:
 
     * ``anon`` (default) — can an anonymous session (JWT-less, or the Supabase
       anon-key caller whose ``auth.role()`` is 'anon') read any row?
     * ``cross-tenant`` — can a session authenticated as one tenant read a
       different tenant's row?
     * ``write`` — can such a session WRITE a row stamped for another tenant?
+    * ``anon-write`` — can an anonymous session insert, change or delete ANY row?
+      Each proof names its ``command``.
     * ``escalation`` — proves the static SEC048 reachability finding: can a
       low-trust role that is a member of a table's owner bypass RLS on the
       owner's not-``FORCE``'d tables (and the SEC042 anon-callable SECDEF case)?
@@ -240,7 +242,7 @@ def verify(
     Provide EXACTLY ONE schema source (``sql`` / ``database_url`` / ``snapshot``
     — same semantics as ``lint``). ``auth_functions`` extends the default auth
     helper set (``auth.uid``/``role``/``jwt``, ``current_setting``).
-    ``anon_roles`` names the roles an ``anon`` proof treats as anonymous —
+    ``anon_roles`` names the roles an ``anon`` / ``anon-write`` proof treats as anonymous —
     default ``["anon", "PUBLIC"]``; set it (e.g. ``["web_anon"]``) for a project
     whose unauthenticated role has a different name, or a ``TO <that role>``
     leak will be mis-proven ``isolated`` against a live DB.
@@ -255,11 +257,11 @@ def verify(
     from pgrls.verify import DEFAULT_AUTH_FUNCTIONS, build_verification
     from pgrls.verify import render_json as verify_render_json
 
-    if mode not in ("anon", "cross-tenant", "write", "escalation"):
+    if mode not in ("anon", "cross-tenant", "write", "anon-write", "escalation"):
         return _error(
             "bad_sql",
             f"unknown verify mode {mode!r}. Use 'anon', 'cross-tenant', "
-            "'write', or 'escalation'.",
+            "'write', 'anon-write', or 'escalation'.",
         )
 
     schema, source, snapshot_version = resolve_schema(
@@ -274,7 +276,7 @@ def verify(
         if auth_functions
         else None
     )
-    # `anon` / `escalation` role-gate the prover to the anon-reachable role set;
+    # `anon` / `anon-write` / `escalation` role-gate the prover to the anon-reachable role set;
     # honor a project whose anonymous role isn't named `anon` (e.g. PostgREST's
     # `web_anon`) — parity with the CLI's `[lint.rules.SEC004].anon_roles`. `None`
     # keeps the default `{anon, PUBLIC}`. Normalized so `public` matches `PUBLIC`.

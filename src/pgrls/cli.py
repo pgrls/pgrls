@@ -4467,6 +4467,7 @@ def _verify_anon_roles(mode: str, rule_options: dict[str, Any]) -> set[str] | No
     * ``anon`` gates every permissive policy to those an anonymous session can
       invoke — honors ``[lint.rules.SEC004].anon_roles`` (the rule that WARNs vs
       ERRORs on the very same inverted-auth shape).
+    * ``anon-write`` asks the same of writes, by the same roles (SEC004's).
     * ``escalation`` proves the SEC042 anon-callable-SECDEF case — honors
       ``[lint.rules.SEC042].anon_roles``.
     * ``reachability`` asks which roles can ``SELECT`` the bypassing view, and
@@ -4480,7 +4481,7 @@ def _verify_anon_roles(mode: str, rule_options: dict[str, Any]) -> set[str] | No
     Other modes (``cross-tenant`` / ``write``) don't role-gate → ``None``.
     """
     try:
-        if mode in ("anon", "reachability"):
+        if mode in ("anon", "anon-write", "reachability"):
             from pgrls.rules.sec004 import _parse_anon_roles
 
             return _parse_anon_roles(rule_options.get("SEC004", {}))
@@ -4526,7 +4527,7 @@ def _identity_columns_from_config(config_path: str | None) -> frozenset[str] | N
     "--mode",
     "mode",
     type=click.Choice(
-        ["anon", "cross-tenant", "write", "escalation", "reachability"]
+        ["anon", "cross-tenant", "write", "anon-write", "escalation", "reachability"]
     ),
     default="anon",
     show_default=True,
@@ -4541,7 +4542,10 @@ def _identity_columns_from_config(config_path: str | None) -> frozenset[str] | N
         "— proven over BOTH gates of each write policy: the new-row gate (WITH "
         "CHECK, or the USING that FOR UPDATE/ALL reuses) and the old-row gate "
         "(USING, for UPDATE/DELETE/ALL); SEC006/SEC020/SEC028/SEC040 are the "
-        "linter fallback. 'escalation': prove the SEC048 finding — a low-trust "
+        "linter fallback. 'anon-write': no anonymous session can INSERT, UPDATE "
+        "or DELETE any row, reported per command (a table that takes anonymous "
+        "inserts on purpose is a LEAK too, marked insert-only — gate with "
+        "--against). 'escalation': prove the SEC048 finding — a low-trust "
         "role that reaches a table's owner (not superuser/BYPASSRLS) bypasses "
         "the RLS on that owner's enabled-but-not-FORCE'd tables; LEAK when the "
         "table's RLS provably isolates tenants (so the bypass defeats real "
@@ -4685,7 +4689,8 @@ def verify(
     a session **write** (INSERT/UPDATE/DELETE) a row of another tenant — proven
     over BOTH gates of each write policy: the new-row gate (`WITH CHECK`, or the
     `USING` that `FOR UPDATE`/`FOR ALL` reuses) and the old-row gate (`USING`,
-    for `UPDATE`/`DELETE`/`ALL`)? Three honest verdicts:
+    for `UPDATE`/`DELETE`/`ALL`)? `--mode anon-write`: can an **anonymous**
+    session insert, change or delete **any** row? Three honest verdicts:
     `PROVEN` (the property is unsatisfiable under the threat model), `LEAK` (it
     *is* violated — with a counterexample row when one characterizes it), or
     `UNVERIFIED` (Z3
@@ -4763,6 +4768,11 @@ def verify(
             "--emit-repro is not supported with --mode reachability (the leak "
             "is a view path, not a policy predicate; the DETAIL column names "
             "the view to query)."
+        )
+    if mode == "anon-write" and (probe or emit_repro_dir is not None):
+        raise click.UsageError(
+            f"{'--probe' if probe else '--emit-repro'} is not supported with "
+            "--mode anon-write yet; the mode reports the static verdict only."
         )
     if mode == "reachability" and probe:
         raise click.UsageError(
