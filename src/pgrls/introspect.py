@@ -2157,14 +2157,18 @@ def _name_spans(sql: str) -> list[tuple[int, int]]:
     """Where `sql` holds names (keywords included), quoted or not. Empty for
     text that does not scan: it does not parse either."""
     # pglast takes quadratic time to place tokens in non-ASCII text. To its
-    # scanner any such character is a letter, so an ASCII one stands in for it.
+    # scanner any such character is a letter, so an ASCII one stands in for it,
+    # except in a dollar quote's tag, which has to stay unlike the next one.
+    if not _NON_ASCII_TAG.search(sql):
+        sql = re.sub(r"[^\x00-\x7f]", "_", sql)
     try:
-        tokens = pglast.parser.scan(re.sub(r"[^\x00-\x7f]", "_", sql))
+        tokens = pglast.parser.scan(sql)
     except pglast.parser.ParseError:
         return []
     return [(t.start, t.end + 1) for t in tokens if t.name not in _NOT_A_NAME]
 
 
+_NON_ASCII_TAG = re.compile(r"\$\w*[^\x00-\x7f]\w*\$")
 _NOT_A_NAME = frozenset(
     ("SCONST", "USCONST", "BCONST", "XCONST", "SQL_COMMENT", "C_COMMENT")
 )
@@ -2183,51 +2187,75 @@ def fold_names(sql: str, folded: dict[int, str]) -> str:
     return "".join([*out, sql[last:]])
 
 
-def names_cut_short(sql: str) -> set[str]:
-    """The names in `sql` that pglast, or a UTF8 server, would cut."""
+def _names_in(sql: str) -> set[str]:
+    """The names in `sql` that are not ASCII, without their quotes."""
     names = set()
     if not sql.isascii() or 'U&"' in sql.upper():
         for start, end in _name_spans(sql):
             name = sql[start:end]
             if name[:3].upper() == 'U&"':
+                other = _UESCAPE.match(sql, end)
+                escape = re.escape(other[1] if other else "\\")
                 name = re.sub(
-                    r"\\(?:\+([0-9A-Fa-f]{6})|([0-9A-Fa-f]{4}))",
-                    lambda m: chr(int(m[1] or m[2], 16)),
+                    f"{escape}(?:({escape})|\\+([0-9A-Fa-f]{{6}})|([0-9A-Fa-f]{{4}}))",
+                    # Past the last code point the text does not parse.
+                    lambda m: m[1] or chr(min(int(m[2] or m[3], 16), sys.maxunicode)),
                     name[2:],
                 )
-            name = name.strip('"')
-            if not name.isascii() and len(name.encode(errors="replace")) > 63:
+            if name.startswith('"'):
+                name = name[1:-1].replace('""', '"')
+            if not name.isascii():
                 names.add(name)
     return names
 
 
-def _refuse_names_cut_short(schema: Schema, encoding: str) -> None:
-    """Postgres cuts a name at 63 bytes of the server's encoding, pglast at 63
-    of UTF8. A name in between is legal, and pglast would read it as another."""
-    texts: list[str | None] = [v.definition for v in schema.views]
-    texts += [r.definition for r in schema.rules or ()]
+_UESCAPE = re.compile(r"\s*UESCAPE\s*'(.)'", re.IGNORECASE)
+
+
+def _refuse_long_names(schema: Schema, encoding: str) -> None:
+    """Postgres cuts a name at 63 bytes of the server's encoding, pglast and a
+    UTF8 server at 63 of UTF8. A name in between is legal here, and is another
+    name in the SQL pgrls parses or in a UTF8 copy it is compared with."""
+    names: set[str | None] = set()
+    texts: list[str | None] = []
     for table in schema.tables:
+        names |= {table.schema, table.name, *table.columns}
+        names |= {i.name for i in table.indexes} | {t.name for t in table.triggers}
+        for fk in table.foreign_keys:
+            names |= {fk.name, fk.ref_schema, fk.ref_table, *fk.ref_columns}
+        names = names.union(table.partition_of or (), *table.inherits)
+        names |= {g.role for g in table.grants} | {g.role for g in table.column_grants}
+        texts += [c.data_type for c in table.column_details]
         for policy in table.policies:
+            names |= {policy.name, *policy.roles}
             texts += [policy.using_sql, policy.with_check_sql]
+    for view in schema.views:
+        names |= {view.schema, view.name, *(g.role for g in view.grants)}
+        texts.append(view.definition)
+    for foreign in schema.foreign_tables:
+        names |= {foreign.schema, foreign.name, *(g.role for g in foreign.grants)}
+    for rule in schema.rules or ():
+        names |= {rule.schema, rule.relation, rule.name}
+        texts.append(rule.definition)
+    for f in schema.security_definer_functions:
+        names |= {f.schema_name, f.function_name}
+        texts += [f.signature, f.definition]
     functions: tuple[SecdefFunction | ImmutableFunction | UserFunction, ...] = (
         *schema.security_definer_functions,
         *schema.immutable_functions,
         *(schema.user_functions or ()),
     )
     texts += [f.body for f in functions if f.language in ("sql", "plpgsql")]
-    names = set().union(*(names_cut_short(text) for text in texts if text))
-    for f in schema.security_definer_functions:
-        # The whole CREATE FUNCTION, whose own name nothing reads back.
-        names |= names_cut_short(f.definition or "") - {f.function_name}
-    if names:
-        shown = ", ".join(repr(n) for n in sorted(names)[:3])
-        more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+    names = names.union(*(_names_in(text) for text in texts if text))
+    long = sorted(n for n in names if n and len(n.encode(errors="replace")) > 63)
+    if long:
+        shown = ", ".join(map(repr, long[:3]))
+        more = f" and {len(long) - 3} more" if len(long) > 3 else ""
         raise ValueError(
-            f"This database is encoded in {encoding}, and its policies, views, "
-            "rules or functions use names that are longer than 63 bytes in "
-            f"UTF8: {shown}{more}. pgrls reads SQL as UTF8, where Postgres cuts "
-            "a name at 63 bytes, and could take one for another. Use shorter "
-            "names there."
+            f"This database is encoded in {encoding} and uses names that are "
+            f"longer than 63 bytes in UTF8: {shown}{more}. pgrls reads SQL as "
+            "UTF8, where Postgres cuts a name at 63 bytes, and could take one "
+            "for another. Use shorter names there."
         )
 
 
@@ -2265,13 +2293,13 @@ def introspect(conn: psycopg.Connection, schemas: list[str]) -> Schema:
     Raises ValueError if any requested schema does not exist on the
     connection, or if any requested schema is a Postgres-reserved
     schema (`pg_catalog`, `information_schema`, `pg_toast`,
-    `pg_temp_*`, `pg_toast_temp_*`), or if its SQL uses a name pgrls
-    would misread (`_refuse_names_cut_short`).
+    `pg_temp_*`, `pg_toast_temp_*`), or if the database uses a name
+    pgrls would misread (`_refuse_long_names`).
     """
     schema = _introspect(conn, schemas)
     encoding = conn.info.parameter_status("server_encoding")
     if encoding not in ("UTF8", "SQL_ASCII"):
-        _refuse_names_cut_short(schema, str(encoding))
+        _refuse_long_names(schema, str(encoding))
     folded = folded_letters(conn)
     return _with_names_folded(schema, folded) if folded else schema
 
