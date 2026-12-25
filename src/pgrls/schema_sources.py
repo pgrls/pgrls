@@ -57,6 +57,7 @@ from pglast.stream import RawStream
 
 from pgrls import ast_utils
 from pgrls._pg_catalog_functions import PG_CATALOG_FUNCTIONS, SQL_RUNNING_BUILTINS
+from pgrls.introspect import refuse_long_names
 from pgrls.model import (
     SNAPSHOT_VERSION,
     Column,
@@ -318,6 +319,11 @@ def _schema_from_snapshot(
             "bad_sql",
             f"{snapshot_path!r} is not a valid pgrls snapshot: {exc}.",
         ) from exc
+
+    try:
+        refuse_long_names(schema, f"The snapshot {snapshot_path!r}")
+    except ValueError as exc:
+        raise SchemaSourceError("bad_sql", str(exc)) from exc
 
     # `from_snapshot` accepted the payload, so `version` is a supported int.
     if payload.get("source") == "sql":

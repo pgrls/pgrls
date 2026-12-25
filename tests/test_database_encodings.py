@@ -7,6 +7,7 @@ punctuation in pgrls's own SQL — so every command failed on both.
 from __future__ import annotations
 
 import ast
+import json
 import os
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from click.testing import CliRunner
 import pgrls
 import pgrls.introspect
 from pgrls.cli import main
+from pgrls.model import Column, Policy, Schema, Table
 from pgrls.testing import PgrlsTestClient
 
 _SETUP = """
@@ -199,6 +201,99 @@ def test_there_need_be_no_public_schema(win1251: str, command: str) -> None:
         assert name in result.output
 
 
+def test_a_snapshot_with_a_long_name_is_refused(tmp_path: Path) -> None:
+    """pgrls 0.16.0 could still read such a database, and write one."""
+    snap = tmp_path / "old.json"
+    table = Table(schema="public", name=_LONG, rls_enabled=True, force_rls=True, policies=())
+    snap.write_text(json.dumps(Schema(tables=(table,), views=()).to_snapshot()))
+    for command in (["diff", str(snap), str(snap)], ["pr", str(snap), str(snap)],
+                    ["lint", "--snapshot", str(snap)]):
+        result = CliRunner().invoke(main, command)
+        assert result.exit_code == 2, (command, result.output)
+        assert "longer than 63 bytes in UTF8" in result.output
+
+
+def _orders(table: str, policy: str, using: str, *, folds: bool) -> Schema:
+    guard = Policy(
+        name=policy, command="ALL", permissive=False, roles=("PUBLIC",),
+        using_sql=using, with_check_sql=None,
+    )
+    return Schema(
+        tables=(
+            Table(
+                schema="public", name=table, rls_enabled=True, force_rls=True,
+                policies=(guard,), columns=("id",),
+                column_details=(Column(name="id", data_type="integer", is_nullable=True),),
+            ),
+        ),
+        views=(),
+        folds_non_ascii=folds,
+    )
+
+
+def _saved(path: Path, schema: Schema) -> str:
+    path.write_text(json.dumps(schema.to_snapshot()), encoding="utf-8")
+    return str(path)
+
+
+def test_only_a_server_that_lowercases_says_so_in_its_snapshot() -> None:
+    folds, does_not = (_orders("t", "p", "id = 1", folds=f) for f in (True, False))
+    assert Schema.from_snapshot(folds.to_snapshot()).folds_non_ascii
+    assert "folds_non_ascii" not in does_not.to_snapshot()
+
+
+def test_names_only_one_server_lowercased_are_not_compared(tmp_path: Path) -> None:
+    """The table looked dropped (breaking) and added (safe), exit 0, though its
+    policy had been opened to everyone."""
+    base = _saved(tmp_path / "b.json", _orders("заказы", "арендатор", "id = 1", folds=True))
+    head = _saved(tmp_path / "h.json", _orders("Заказы", "Арендатор", "true", folds=False))
+    for command in (["diff", base, head], ["diff", head, base], ["pr", base, head]):
+        result = CliRunner().invoke(main, command)
+        assert result.exit_code == 2, (command, result.output)
+        assert "Cannot compare these" in result.output
+
+
+def test_a_rename_that_changes_case_is_still_compared(tmp_path: Path) -> None:
+    base = _saved(tmp_path / "b.json", _orders("заказы", "p", "id = 1", folds=False))
+    head = _saved(tmp_path / "h.json", _orders("Заказы", "p", "id = 1", folds=False))
+    assert CliRunner().invoke(main, ["diff", base, head]).exit_code == 0
+
+
+@pytest.mark.parametrize(
+    "migration",
+    [
+        "DROP POLICY IF EXISTS Арендатор ON заказы;",
+        "ALTER TABLE IF EXISTS Заказы DISABLE ROW LEVEL SECURITY;",
+        "DO $$ BEGIN DROP POLICY IF EXISTS Арендатор ON заказы; END $$;",
+        "DO $$ BEGIN EXECUTE 'DROP POLICY IF EXISTS Арендатор ON заказы'; END $$;",
+    ],
+)
+def test_diff_apply_refuses_a_name_the_base_server_lowercases(
+    tmp_path: Path, migration: str
+) -> None:
+    """The UTF8 database found no such policy to drop: "no changes", exit 0."""
+    base = _saved(tmp_path / "b.json", _orders("заказы", "арендатор", "id = 1", folds=True))
+    script = tmp_path / "m.sql"
+    script.write_text(migration, encoding="utf-8")
+    result = CliRunner().invoke(main, ["diff", base, "--apply", str(script)])
+    assert result.exit_code == 2, result.output
+    assert "Write it in lowercase there" in result.output
+
+
+def test_diff_apply_runs_a_migration_in_lowercase(tmp_path: Path) -> None:
+    base = _saved(tmp_path / "b.json", _orders("заказы", "арендатор", "id = 1", folds=True))
+    script = tmp_path / "m.sql"
+    script.write_text(
+        "-- Заказы без арендатора\n"
+        "COMMENT ON TABLE заказы IS 'Заказы';\n"
+        "DROP POLICY IF EXISTS арендатор ON заказы;",
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(main, ["diff", base, "--apply", str(script)])
+    assert result.exit_code == 1, result.output
+    assert "DANGEROUS" in result.output
+
+
 def test_names_are_found_however_they_are_written() -> None:
     names = pgrls.introspect._names_in
     assert names("SELECT 'имя' /* имя */ -- имя") == set()
@@ -208,6 +303,7 @@ def test_names_are_found_however_they_are_written() -> None:
     assert len(names('SELECT U&"\\+110000"')) == 1  # no such character: no crash
     # The two tags are as long as each other, and the inner one is not closed.
     assert names("a := $ж$ x $я$ y $ж$; SELECT Имя") == {"Имя"}
+    assert names("a := $——$ x $№№$ y $——$; SELECT Имя") == {"Имя"}
 
 
 def test_names_in_a_body_are_lowercased_as_the_server_does() -> None:
@@ -227,6 +323,7 @@ def test_names_in_a_body_are_lowercased_as_the_server_does() -> None:
     body = "PERFORM 1 FROM Übung; -- Prüfung\n" * 4000
     started = time.monotonic()
     assert fold(body, german) == body.replace("Ü", "ü")
+    fold(body + "SELECT '$имя$'", german)
     assert time.monotonic() - started < 5
 
 
