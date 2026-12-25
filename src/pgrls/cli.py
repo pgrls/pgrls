@@ -2719,7 +2719,8 @@ def _refuse_if_one_side_lowercases(base: Schema, head: Schema) -> None:
         return
     names: set[str] = set()
     for t in (*base.tables, *head.tables):
-        names |= {t.schema, t.name, *t.columns, *(g.role for g in t.grants)}
+        names |= {t.schema, t.name, *t.columns}
+        names |= {g.role for g in t.grants} | {g.role for g in t.column_grants}
         for policy in t.policies:
             names |= {policy.name, *policy.roles}
             for clause in (policy.using_sql, policy.with_check_sql):

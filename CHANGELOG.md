@@ -20,8 +20,9 @@ breaking changes — they will be called out in this file.
   cannot read something: most names longer than 63 bytes in UTF8 (32 or more
   Cyrillic letters, say); text Postgres cannot convert to UTF8, such as invalid
   bytes in `SQL_ASCII` or anything in `MULE_INTERNAL`; and a
-  comparison of databases with non-ASCII names when only one of the servers
-  lowercases them (`diff --apply` counts as one with a UTF8 server).
+  comparison of databases with non-ASCII table, column, policy or role names
+  when only one of the servers lowercases them (`diff --apply` counts as one
+  with a UTF8 server, and looks at the names in the base).
 - `pgrls perf --statements` reads only the current database's statements, and
   says why `pg_stat_statements` could not be read instead of always blaming a
   missing extension.

@@ -2236,7 +2236,7 @@ def refuse_long_names(schema: Schema, source: str, *, bodies: bool) -> None:
         names |= {i.name for i in table.indexes} | {t.name for t in table.triggers}
         for fk in table.foreign_keys:
             names |= {fk.name, fk.ref_schema, fk.ref_table, *fk.ref_columns}
-        names = names.union(table.partition_of or (), *table.inherits)
+        names.update(table.partition_of or (), *table.inherits)
         names |= {g.role for g in table.grants} | {g.role for g in table.column_grants}
         texts += [c.data_type for c in table.column_details]
         for policy in table.policies:
