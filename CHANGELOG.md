@@ -16,9 +16,10 @@ breaking changes — they will be called out in this file.
   stopped with an encoding error. pgrls now asks for UTF8 on each connection it
   opens, as do `PgrlsTestClient.connect` and the tests `--emit-repro` writes,
   and it lowercases a non-ASCII letter of an unquoted name in a function body
-  where the server does. Two cases stop with an error: a table, column, schema
-  or function name that is longer than 63 bytes once in UTF8, which pgrls would
-  misread, and a `SQL_ASCII` database holding text that is not valid UTF8.
+  where the server does. Two kinds of database still stop with an error: one
+  whose policies, views or functions use a name longer than 63 bytes in UTF8,
+  which pgrls would misread, and one holding text Postgres cannot convert to
+  UTF8, such as invalid bytes in `SQL_ASCII`.
 - `pgrls perf --statements` reads only the current database's statements, and
   says why `pg_stat_statements` could not be read instead of always blaming a
   missing extension.

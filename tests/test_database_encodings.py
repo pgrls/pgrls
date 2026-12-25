@@ -105,48 +105,77 @@ def test_the_test_client_returns_text(encoded_url: str) -> None:
             assert client.fetchall('SELECT owner FROM "café"') == [{"owner": "zoë"}]
 
 
-def test_a_name_utf8_would_cut_short_is_refused(pg_url: str) -> None:
-    """63 WIN1251 bytes can be 126 in UTF8, and pglast cuts at 63: a definer
-    function reading the table was then not traced to it, so `matrix --prove`
-    called the leaking table proven."""
-    long, policy = "договоры_аренды_нежилых_помещений_архив", "ж" * 60
+@pytest.fixture
+def win1251(pg_url: str) -> Generator[str, None, None]:
     with psycopg.connect(pg_url, autocommit=True) as admin:
         admin.execute("DROP DATABASE IF EXISTS enc_win1251")
         admin.execute(
             "CREATE DATABASE enc_win1251 ENCODING 'WIN1251' "
             "TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C'"
         )
-        url = urlsplit(pg_url)._replace(path="/enc_win1251").geturl()
-        try:
-            with psycopg.connect(url, client_encoding="utf8", autocommit=True) as conn:
-                conn.execute("CREATE TABLE t (id int)")
-                conn.execute("ALTER TABLE t ENABLE ROW LEVEL SECURITY")
-                # A policy's name is never read back out of SQL.
-                conn.execute(f'CREATE POLICY "{policy}" ON t USING (id = 1)')
-                args = ["report", "--database-url", url]
-                assert CliRunner().invoke(main, args).exit_code == 0
-                for create in (
-                    f'CREATE TABLE "{long}" (id int)',
-                    f'ALTER TABLE t RENAME COLUMN id TO "{long}"',
-                    f'CREATE SCHEMA other CREATE VIEW "{long}" AS SELECT 1 AS a',
-                    f"CREATE FUNCTION \"{long}\"() RETURNS int LANGUAGE sql AS 'SELECT 1'",
-                ):
-                    with conn.transaction(force_rollback=True):
-                        conn.execute(create)
-                        with pytest.raises(ValueError, match="encoded in WIN1251.*"):
-                            pgrls.introspect.introspect(conn, ["public"])
-                conn.execute(f'CREATE TABLE "{long}" (id int)')
-                result = CliRunner().invoke(main, args)
-                assert result.exit_code == 2
-                assert long in result.output
-        finally:
-            admin.execute("DROP DATABASE enc_win1251 WITH (FORCE)")
+        yield urlsplit(pg_url)._replace(path="/enc_win1251").geturl()
+        admin.execute("DROP DATABASE enc_win1251 WITH (FORCE)")
+
+
+_LONG = "договоры_аренды_нежилых_помещений_архив"  # 39 bytes there, 74 in UTF8
+
+
+@pytest.mark.parametrize(
+    "create",
+    [
+        f'CREATE POLICY p ON t USING ("{_LONG}" = 1)',
+        f'CREATE POLICY p ON t FOR INSERT WITH CHECK ("{_LONG}" = 1)',
+        f'CREATE VIEW v AS SELECT "{_LONG}" FROM t',
+        f"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1 FROM \"{_LONG}\"'",
+        # In a schema that was not asked for: `matrix` follows those too.
+        "CREATE FUNCTION other.f() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS "
+        f"'BEGIN RETURN (SELECT 1 FROM \"{_LONG}\"); END'",
+        # Names no catalog holds: a CTE cut to the table's name hid the read
+        # of it, and two aliases cut alike made `x.id = y.id` always true.
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql IMMUTABLE AS "
+        f"'WITH \"{_LONG}\" AS (SELECT 1) SELECT 1'",
+        f'CREATE POLICY p ON t USING (EXISTS (SELECT FROM t AS "{_LONG}"))',
+        f"CREATE POLICY p ON t USING ('a'::\"{_LONG}\" = 'a')",
+    ],
+)
+def test_a_name_pglast_would_cut_short_is_refused(win1251: str, create: str) -> None:
+    """pglast cuts a name at 63 bytes of UTF8, this server at 63 of its own. A
+    definer function reading such a table was not traced to it, so `matrix
+    --prove` called the leaking table proven."""
+    with psycopg.connect(win1251, client_encoding="utf8", autocommit=True) as conn:
+        conn.execute("SET check_function_bodies = off")
+        conn.execute("CREATE SCHEMA other")
+        conn.execute(f'CREATE TABLE t (id int, "{_LONG}" int)')
+        conn.execute(f"CREATE TYPE \"{_LONG}\" AS ENUM ('a')")
+        conn.execute(create)
+    result = CliRunner().invoke(main, ["lint", "--database-url", win1251])
+    assert result.exit_code == 2
+    assert f"longer than 63 bytes in UTF8: '{_LONG}'" in result.output
+
+
+@pytest.mark.parametrize(
+    "command", ["lint", "fix", "report", "matrix --prove", "generate", "verify"]
+)
+def test_a_long_name_no_sql_uses_is_fine(win1251: str, command: str) -> None:
+    # Also: there need be no schema called `public`.
+    policy = "ж" * 60
+    with psycopg.connect(win1251, client_encoding="utf8", autocommit=True) as conn:
+        conn.execute("DROP SCHEMA public; CREATE SCHEMA app")
+        conn.execute(f'CREATE TABLE app."{_LONG}" (id int, tenant_id int)')
+        conn.execute(f'ALTER TABLE app."{_LONG}" ENABLE ROW LEVEL SECURITY')
+        conn.execute(f'CREATE POLICY "{policy}" ON app."{_LONG}" USING (id = 1)')
+    result = CliRunner().invoke(
+        main, [*command.split(), "--schemas", "app", "--database-url", win1251]
+    )
+    assert result.exit_code in (0, 1), result.output
+    if command != "generate":  # it has a policy, so there is nothing to generate
+        assert _LONG in result.output
 
 
 def test_names_in_a_body_are_lowercased_as_the_server_does() -> None:
     # The images the suite runs on have no single-byte locale, so the letters
     # a German LATIN1 server reports are given here.
-    fold = pgrls.introspect._fold_names
+    fold = pgrls.introspect.fold_names
     german = {ord("Ü"): "ü", ord("Ä"): "ä"}
     assert (
         fold("SELECT Ä.x, 'Ü' AS \"Ü\" FROM Überweisungen Ä -- Ü", german)

@@ -48,6 +48,7 @@ from pgrls._html_common import html_page, resolve_generated_at, to_iso_z
 from pgrls._render_common import make_dispatcher, pluralize, render_text_table
 from pgrls.ast_utils import extract_range_vars
 from pgrls.formatters._common import gfm_inline_code, safe_location
+from pgrls.introspect import fold_names, folded_letters
 from pgrls.model import Schema
 
 _PERF_CSS = """    tr:nth-child(even) td { background: #0d1117; }
@@ -267,6 +268,7 @@ def collect_statements(
             conn.rollback()
             on_error(str(exc).partition("\n")[0])
             return None
+    folded = folded_letters(conn)
     return [
         StatementStat(
             query=row["query"],
@@ -274,7 +276,7 @@ def collect_statements(
             total_exec_ms=row["total_exec_time"],
             mean_exec_ms=row["mean_exec_time"],
             rows=row["rows"],
-            tables=_relations_in(row["query"]),
+            tables=_relations_in(fold_names(row["query"], folded)),
         )
         for row in rows
     ]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import psycopg
@@ -645,6 +646,7 @@ class _FakeStmtConn:
     def __init__(self, ext_present, rows, raise_on_query=False):
         self._cur = _FakeStmtCursor(ext_present, rows, raise_on_query)
         self.rolled_back = False
+        self.info = SimpleNamespace(parameter_status=lambda name: "UTF8")
 
     def cursor(self, **kw):
         return self._cur
