@@ -344,21 +344,24 @@ def test_commit_baseline_swallows_docker_error(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "failures, expected, attempts",
-    [(1, None, 2), (2, "lease does not exist", 2)],
+    "errors, expected, attempts",
+    [
+        (["lease does not exist"], None, 2),
+        (["lease does not exist", "no such file or directory"], None, 3),
+        (["disk full"] * 3, "disk full", 3),
+    ],
 )
-def test_commit_baseline_tries_once_more_when_docker_refuses(
-    monkeypatch, failures, expected, attempts
+def test_commit_baseline_tries_again_when_docker_refuses(
+    monkeypatch, errors, expected, attempts
 ):
-    """An image prune anywhere on the machine makes a commit under way fail,
-    and testcontainers prunes about 10 s after any session ends. It is over by
-    the second try; a second refusal is something else and is reported."""
+    """An image prune anywhere on the machine can fail a commit under way, and
+    testcontainers prunes about 10 s after any session ends."""
     import docker
     from docker.errors import APIError
 
     client = MagicMock()
     commit = client.containers.get.return_value.commit
-    commit.side_effect = [APIError("lease does not exist")] * failures + [None]
+    commit.side_effect = [*map(APIError, errors), None]
     monkeypatch.setattr(docker, "from_env", lambda: client)
 
     assert (
@@ -368,3 +371,20 @@ def test_commit_baseline_tries_once_more_when_docker_refuses(
         == expected
     )
     assert commit.call_count == attempts
+
+
+def test_commit_baseline_does_not_repeat_a_timeout(monkeypatch):
+    import docker
+
+    client = MagicMock()
+    commit = client.containers.get.return_value.commit
+    commit.side_effect = TimeoutError("read timed out")
+    monkeypatch.setattr(docker, "from_env", lambda: client)
+
+    assert (
+        _apply_cache.commit_baseline(
+            container_id="abc123", tag="pgrls-baseline:abcdef0123456789"
+        )
+        == "read timed out"
+    )
+    assert commit.call_count == 1

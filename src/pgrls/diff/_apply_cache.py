@@ -213,7 +213,7 @@ def commit_baseline(*, container_id: str, tag: str) -> str | None:
     try:
         client = docker.from_env()
         container = client.containers.get(container_id)
-        for last_try in (False, True):
+        for tries_left in (2, 1, 0):
             try:
                 container.commit(
                     repository=repo,
@@ -224,11 +224,13 @@ def commit_baseline(*, container_id: str, tag: str) -> str | None:
                 )
                 break
             except APIError as exc:
-                # An image prune by any process on the machine makes a commit
-                # under way fail ("lease does not exist"), whatever it prunes,
-                # and testcontainers' reaper runs one about 10 s after every
-                # session ends, an earlier `diff --apply` included.
-                if last_try:
+                # An image prune by any process on the machine can fail a commit
+                # under way (seen on Docker 29 with the containerd image store),
+                # whatever it prunes and with various errors: "lease does not
+                # exist", a missing blob or snapshot file. testcontainers' reaper
+                # runs one about 10 s after every session ends, an earlier
+                # `diff --apply` included.
+                if not tries_left:
                     raise
                 logger.debug("docker commit %r failed, retrying: %s", tag, exc)
         logger.debug("Committed baseline cache: %s", tag)
