@@ -57,6 +57,7 @@ from pglast.stream import RawStream
 
 from pgrls import ast_utils
 from pgrls._pg_catalog_functions import PG_CATALOG_FUNCTIONS, SQL_RUNNING_BUILTINS
+from pgrls.introspect import refuse_long_names
 from pgrls.model import (
     SNAPSHOT_VERSION,
     Column,
@@ -255,7 +256,7 @@ def _schema_from_database(database_url: str, schemas: tuple[str, ...]) -> Schema
     from pgrls.introspect import introspect
 
     try:
-        with psycopg.connect(database_url) as conn:
+        with psycopg.connect(database_url, client_encoding="utf8") as conn:
             return introspect(conn, schemas=list(schemas))
     except psycopg.Error as exc:
         # NEVER include `exc` verbatim or `database_url` — either can leak
@@ -318,6 +319,11 @@ def _schema_from_snapshot(
             "bad_sql",
             f"{snapshot_path!r} is not a valid pgrls snapshot: {exc}.",
         ) from exc
+
+    try:
+        refuse_long_names(schema, f"The snapshot {snapshot_path!r}", bodies=False)
+    except ValueError as exc:
+        raise SchemaSourceError("bad_sql", str(exc)) from exc
 
     # `from_snapshot` accepted the payload, so `version` is a supported int.
     if payload.get("source") == "sql":

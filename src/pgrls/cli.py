@@ -74,7 +74,7 @@ from pgrls.history import (
     load_snapshots,
 )
 from pgrls.history import render as render_history
-from pgrls.introspect import introspect
+from pgrls.introspect import introspect, non_ascii_names, refuse_long_names
 from pgrls.model import Schema
 from pgrls.matrix import MATRIX_FORMATS, build_matrix, introspect_for_matrix
 from pgrls.matrix import render as render_matrix
@@ -661,7 +661,7 @@ def lint(
                     or "No database connection: pass --database-url or set DATABASE_URL."
                 )
             try:
-                with psycopg.connect(effective.database_url) as conn:
+                with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
                     schema = introspect(conn, schemas=effective.schemas)
             except psycopg.Error as exc:
                 raise ToolError(f"Database error: {exc}") from exc
@@ -1091,7 +1091,7 @@ def _connect_and_introspect(
     )
     assert effective.database_url is not None  # guaranteed above
     try:
-        with psycopg.connect(effective.database_url) as conn:
+        with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             schema = introspect(conn, schemas=effective.schemas)
     except psycopg.Error as exc:
         raise ToolError(f"Database error: {exc}") from exc
@@ -1197,7 +1197,7 @@ def _connect_introspect_ctx(
     )
     assert effective.database_url is not None  # guaranteed above
     try:
-        with psycopg.connect(effective.database_url) as conn:
+        with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             conn.isolation_level = isolation
             schema = introspect(conn, schemas=effective.schemas)
             yield effective, conn, schema
@@ -2410,7 +2410,7 @@ def snapshot(
                 "or build a snapshot offline with --sql-file / --snapshot."
             )
         try:
-            with psycopg.connect(effective.database_url) as conn:
+            with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
                 schema = introspect(conn, schemas=effective.schemas)
         except psycopg.Error as exc:
             raise ToolError(f"Database error: {exc}") from exc
@@ -2672,7 +2672,7 @@ def _resolve_diff_source(arg: str, *, schemas: list[str]) -> Schema:
         arg = arg.removeprefix("file://")
     elif "://" in arg:
         try:
-            with psycopg.connect(arg) as conn:
+            with psycopg.connect(arg, client_encoding="utf8") as conn:
                 return introspect(conn, schemas=schemas)
         except psycopg.Error as exc:
             # Do NOT interpolate `arg` — it is a DSN that may embed a
@@ -2694,16 +2694,45 @@ def _resolve_diff_source(arg: str, *, schemas: list[str]) -> Schema:
                 "'://' (e.g. postgres://...)."
             ) from exc
         try:
-            return Schema.from_snapshot(payload)
+            schema = Schema.from_snapshot(payload)
         except (ValueError, KeyError, TypeError) as exc:
             raise ToolError(
                 f"{arg!r}: not a valid pgrls snapshot — {exc}"
             ) from exc
+        try:
+            refuse_long_names(schema, f"The snapshot {arg!r}", bodies=False)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        return schema
 
     raise ToolError(
         f"{arg!r}: not a database URL (no '://') and not an existing file. "
         "Pass a URL like postgres://... or a path to a snapshot JSON file."
     )
+
+
+def _refuse_if_one_side_lowercases(base: Schema, head: Schema) -> None:
+    """One DDL gives other names on a server with `folds_non_ascii` than on one
+    without. A table then looks dropped and added, which hides what happened to
+    its policies."""
+    if base.folds_non_ascii == head.folds_non_ascii:
+        return
+    names: set[str] = set()
+    for t in (*base.tables, *head.tables):
+        names |= {t.schema, t.name, *t.columns}
+        names |= {g.role for g in t.grants} | {g.role for g in t.column_grants}
+        for policy in t.policies:
+            names |= {policy.name, *policy.roles}
+            for clause in (policy.using_sql, policy.with_check_sql):
+                names |= non_ascii_names(clause or "")
+    if found := sorted(name for name in names if not name.isascii()):
+        raise ToolError(
+            f"Cannot compare these: they use non-ASCII names ({found[0]!r}), and "
+            "only one of the two servers lowercases such letters in unquoted "
+            "names, so the same SQL can give two different names. Compare two "
+            "databases with the same encoding and locale. (`--apply` tries the "
+            "migration in a UTF8 database, which does not lowercase them.)"
+        )
 
 
 def _apply_migration_for_diff(
@@ -2855,7 +2884,7 @@ def _apply_migration_for_diff(
         vlog(f"booted in {time.monotonic() - boot_start:.2f}s")
         url = pg.get_connection_url(driver=None)
         try:
-            with psycopg.connect(url, autocommit=True) as conn:
+            with psycopg.connect(url, autocommit=True, client_encoding="utf8") as conn:
                 with conn.cursor() as cur:
                     if not cache_hit:
                         from psycopg import sql
@@ -2929,7 +2958,7 @@ def _apply_migration_for_diff(
                     vlog(f"migration applied in {time.monotonic() - migration_start:.2f}s")
             # 6. Introspect the resulting schema.
             introspect_start = time.monotonic()
-            with psycopg.connect(url) as conn:
+            with psycopg.connect(url, client_encoding="utf8") as conn:
                 result = introspect(conn, schemas=schemas)
             vlog(f"introspected in {time.monotonic() - introspect_start:.2f}s")
             return result
@@ -3227,6 +3256,7 @@ def diff(
     base_schema = _resolve_diff_source(base, schemas=schema_list)
 
     if migration_path is not None:
+        _refuse_if_one_side_lowercases(base_schema, Schema(tables=(), views=()))
         # --apply path: spin up testcontainer, restore base via
         # Schema.to_sql(), apply migration, introspect → head.
         head_schema = _apply_migration_for_diff(
@@ -3247,6 +3277,7 @@ def diff(
     else:
         assert head is not None  # guaranteed by the fallback chain above
         head_schema = _resolve_diff_source(head, schemas=schema_list)
+        _refuse_if_one_side_lowercases(base_schema, head_schema)
 
     changes = diff_schemas(
         base_schema,
@@ -3482,6 +3513,7 @@ def pr(
     # otherwise every predicate rule (SEC004, SEC038, PERF001, …) silently
     # no-ops and a real leak in the head would false-PASS. No-op for a URL head.
     head_schema = reparse_policy_asts(_resolve_diff_source(head, schemas=schema_list))
+    _refuse_if_one_side_lowercases(base_schema, head_schema)
 
     # Lint the head. A head built offline from DDL (`snapshot --sql-file`)
     # can't be trusted for catalog-dependent rules — their inputs (indexes,
@@ -4398,7 +4430,7 @@ def matrix(
         raise click.UsageError(str(exc)) from exc
     assert effective.database_url is not None  # guaranteed above
     try:
-        with psycopg.connect(effective.database_url) as conn:
+        with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             schema, grid = introspect_for_matrix(conn, effective.schemas)
     except psycopg.Error as exc:
         raise ToolError(f"Database error: {exc}") from exc
@@ -4880,6 +4912,7 @@ def verify(
         base_schema = reparse_policy_asts(
             _resolve_diff_source(against, schemas=schema_list)
         )
+        _refuse_if_one_side_lowercases(base_schema, schema)
         if mode == "escalation":
             # A pre-v27 baseline never captured SECURITY DEFINER `SET` clauses;
             # read that as "no SET clause" so the gate reports the leaks THIS
@@ -5226,7 +5259,7 @@ def coverage(
 
     assert effective.database_url is not None  # guaranteed above
     try:
-        with psycopg.connect(effective.database_url) as conn:
+        with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             schema = introspect(conn, schemas=effective.schemas)
     except psycopg.Error as exc:
         raise ToolError(f"Database error: {exc}") from exc
@@ -5402,12 +5435,15 @@ def perf(
 
     assert effective.database_url is not None  # guaranteed above
     stmt_rows: list[StatementStat] | None = None
+    unreadable: list[str] = []
     try:
-        with psycopg.connect(effective.database_url) as conn:
+        with psycopg.connect(effective.database_url, client_encoding="utf8") as conn:
             schema = introspect(conn, schemas=effective.schemas)
             stats = collect_table_stats(conn, effective.schemas)
             if statements:
-                stmt_rows = collect_statements(conn)
+                stmt_rows = collect_statements(
+                    conn, on_error=unreadable.append
+                )
     except psycopg.Error as exc:
         raise ToolError(f"Database error: {exc}") from exc
     except ValueError as exc:
@@ -5423,7 +5459,7 @@ def perf(
         if stmt_rows is None:
             click.echo(
                 "pgrls: --statements: pg_stat_statements is unavailable "
-                "(extension not installed, or registered but unreadable); "
+                f"({unreadable[0] if unreadable else 'extension not installed'}); "
                 "reporting table-level stats only.",
                 err=True,
             )

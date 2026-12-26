@@ -1882,6 +1882,9 @@ class Schema:
     # can create a schema of their own and put it on their search_path. Live
     # only; `None` = not captured.
     database_create: tuple[str, ...] | None = field(default=None, compare=False)
+    # The server lowercases non-ASCII letters of an unquoted name, which one
+    # that is UTF8 never does. The same DDL then makes other names there.
+    folds_non_ascii: bool = field(default=False, compare=False)
 
     @cached_property
     def _by_qname(self) -> dict[str, Table]:
@@ -2382,6 +2385,7 @@ class Schema:
                 }
                 for ft in self.foreign_tables
             ],
+            **({"folds_non_ascii": True} if self.folds_non_ascii else {}),
         }
 
     @classmethod
@@ -2643,6 +2647,7 @@ class Schema:
                     for r in payload["rules"]
                 )
             ),
+            folds_non_ascii=bool(payload.get("folds_non_ascii", False)),
         )
 
     def to_sql(self) -> str:

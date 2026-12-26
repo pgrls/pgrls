@@ -1,10 +1,12 @@
 """Read RLS-relevant state from `pg_catalog` into a normalized Schema."""
 from __future__ import annotations
 
+import re
 import sys
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any, cast
 
 import pglast
@@ -290,8 +292,8 @@ WHERE c.relkind IN ('r', 'p')
   -- relacl=NULL and aclexplode yields nothing, so the owner's
   -- always-implicit privileges are invisible. But the moment ANY explicit
   -- GRANT is added, Postgres materializes the FULL ACL including the
-  -- owner's self-grant — which would then surface as a phantom
-  -- DIFF_GRANT_ADDED on the owner (and to_sql() would re-emit GRANT … TO
+  -- owner's self-grant - which would then surface as a phantom
+  -- DIFF_GRANT_ADDED on the owner (and to_sql() would re-emit GRANT ... TO
   -- owner for diff --apply). The owner always holds these privileges, so
   -- it is never a real delta; drop the row so capture is independent of
   -- whether other grants exist.
@@ -356,7 +358,7 @@ SELECT
     pg_get_viewdef(c.oid, true) AS definition,
     -- A `security_invoker = false` view executes as its OWNER, so the RLS of
     -- the tables it reads is evaluated against the owner rather than the
-    -- caller. Whether that is a *bypass* depends on the owner being exempt —
+    -- caller. Whether that is a *bypass* depends on the owner being exempt -
     -- either it owns the table and the table is not FORCE'd, or it is
     -- superuser / BYPASSRLS. `verify --mode reachability` needs both to tell
     -- an exempt owner from an ordinary one; same shape as the SECDEF-function
@@ -481,7 +483,7 @@ JOIN pg_catalog.pg_depend d
  -- from one cluster-wide counter shared across catalogs, so without this
  -- a rewrite-rule dependency on a pg_proc / pg_type / pg_operator object
  -- whose OID happens to collide with a pg_class relation OID would join
- -- through and emit a phantom (ref_schema, ref_name) — a spurious view
+ -- through and emit a phantom (ref_schema, ref_name) - a spurious view
  -- reference that VIEW001/002/003 could then report as an RLS leak. The
  -- function-result deps the fixture notes are tracked via pg_proc, not
  -- pg_class, so they must be structurally excluded here, not by luck.
@@ -493,7 +495,7 @@ WHERE v.relkind IN ('v', 'm')
   -- the view reads.
   AND r.ev_type = '1'
   AND t.relkind IN ('r', 'p', 'v', 'm')  -- tables, partitioned tables, AND
-                                         -- views/matviews so view→view
+                                         -- views/matviews so view->view
                                          -- chains can be resolved in Python
   AND vn.nspname = ANY(%s)
   AND v.oid != t.oid             -- exclude self-rule rows
@@ -761,7 +763,7 @@ SELECT
     n.nspname AS schema_name,
     p.proname AS function_name,
     -- A SQL-standard `BEGIN ATOMIC` body (PG14+) is stored PARSED in
-    -- `prosqlbody`, and `prosrc` is EMPTY — not NULL, so COALESCE alone would
+    -- `prosqlbody`, and `prosrc` is EMPTY - not NULL, so COALESCE alone would
     -- not save us. Every body-reading consumer (VIEW004's table resolver, and
     -- through it `pgrls vector`'s retrieval-path discovery) then sees nothing
     -- and silently skips the function: two functionally identical SECDEF
@@ -2111,14 +2113,213 @@ def _fetch_foreign_tables(
     )
 
 
+# pglast reads SQL as a UTF8 server does; on another encoding two rules differ:
+# which letters of an unquoted name are lowercased, and where a name is cut.
+
+# A single-byte server lowercases a non-ASCII letter of an unquoted name when
+# its locale does; pglast leaves it. `parse_ident` applies the server's rule.
+_FOLDED_LETTERS_SQL = """
+SELECT letter, folded
+FROM (
+    SELECT letter, (pg_catalog.parse_ident('a' || letter))[1] AS folded
+    FROM (
+        SELECT pg_catalog.chr(code) AS letter
+        FROM pg_catalog.generate_series(128, 255) AS code
+    ) letters
+) names
+WHERE folded <> 'a' || letter
+"""
+
+_SINGLE_BYTE_SQL = """
+SELECT pg_catalog.pg_encoding_max_length(encoding) = 1 AS single_byte
+FROM pg_catalog.pg_database
+WHERE datname = pg_catalog.current_database()
+"""
+
+
+def folded_letters(conn: psycopg.Connection) -> dict[int, str]:
+    """The non-ASCII letters this server lowercases in an unquoted name, for
+    `fold_names`; empty where it reads names as pglast does."""
+    # SQL_ASCII holds bytes, here read as UTF8. Lowercasing single bytes of a
+    # UTF8 letter, as some locales do there, all but never leaves a valid name.
+    if conn.info.parameter_status("server_encoding") in ("UTF8", "SQL_ASCII"):
+        return {}
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(_SINGLE_BYTE_SQL)
+        row = cur.fetchone()
+        if row is None or not row["single_byte"]:
+            return {}
+        cur.execute(_FOLDED_LETTERS_SQL)
+        return {ord(r["letter"]): r["folded"][1:] for r in cur.fetchall()}
+
+
+def _tokens(sql: str) -> list[tuple[str, int, int]]:
+    """The kind, start and end of each token. Empty for text that does not
+    scan: it does not parse either."""
+    # pglast takes quadratic time to place tokens in non-ASCII text. To its
+    # scanner any such character is a letter, so an ASCII one stands in for it:
+    # `_`, or in the tag of a dollar quote one of its own, to keep tags apart.
+    # Not a letter that starts a string, as in E'' or U&''.
+    in_tags = "".join(_TAG.findall(sql))
+    letters = (c for c in "acdfghijklmopqrstvwyzACDFGHIJKLMOPQRSTVWYZ" if c not in in_tags)
+    stand_in = dict(zip(sorted(set(re.findall(_NON_ASCII, in_tags))), letters))
+    masked = re.sub(_NON_ASCII, lambda m: stand_in.get(m[0], "_"), sql)
+    try:
+        return [(t.name, t.start, t.end + 1) for t in pglast.parser.scan(masked)]
+    except pglast.parser.ParseError:
+        return []
+
+
+_NON_ASCII = r"[^\x00-\x7f]"
+_TAG = re.compile(r"\$(?=((?:[A-Za-z_]|[^\x00-\x7f])(?:\w|[^\x00-\x7f])*)\$)")
+_NOT_A_NAME = frozenset(
+    ("SCONST", "USCONST", "BCONST", "XCONST", "SQL_COMMENT", "C_COMMENT")
+)
+
+
+def _name_spans(sql: str) -> list[tuple[int, int]]:
+    """Where `sql` holds names (keywords included), quoted or not."""
+    return [
+        (start, end) for kind, start, end in _tokens(sql) if kind not in _NOT_A_NAME
+    ]
+
+
+def fold_names(sql: str, folded: dict[int, str]) -> str:
+    """`sql` with its unquoted names lowercased as the server does."""
+    if not folded.keys() & set(map(ord, sql)):
+        return sql
+    out, last = [], 0
+    for start, end in _name_spans(sql):
+        word = sql[start:end]
+        if not word.endswith('"'):
+            out += [sql[last:start], word.translate(folded)]
+            last = end
+    return "".join([*out, sql[last:]])
+
+
+def non_ascii_names(sql: str) -> set[str]:
+    """The names in `sql` that are not ASCII, without their quotes."""
+    names = set()
+    if not sql.isascii() or 'U&"' in sql.upper():
+        for start, end in _name_spans(sql):
+            name = sql[start:end]
+            if name[:3].upper() == 'U&"':
+                other = _UESCAPE.match(sql, end)
+                escape = re.escape(other[1] if other else "\\")
+                name = re.sub(
+                    f"{escape}(?:({escape})|\\+([0-9A-Fa-f]{{6}})|([0-9A-Fa-f]{{4}}))",
+                    # Past the last code point the text does not parse.
+                    lambda m: m[1] or chr(min(int(m[2] or m[3], 16), sys.maxunicode)),
+                    name[2:],
+                )
+            if name.startswith('"'):
+                name = name[1:-1].replace('""', '"')
+            if not name.isascii():
+                names.add(name)
+    return names
+
+
+_UESCAPE = re.compile(r"\s*UESCAPE\s*'(.)'", re.IGNORECASE)
+
+
+def refuse_long_names(schema: Schema, source: str, *, bodies: bool) -> None:
+    """Postgres cuts a name at 63 bytes of the server's encoding, pglast and a
+    UTF8 server at 63 of UTF8. A name in between is legal where it comes from,
+    and is another name in the SQL pgrls parses or in a UTF8 copy.
+
+    `bodies`: look in function bodies too. They are kept as typed, so on a UTF8
+    server they can hold such a name, which it cuts as pglast does."""
+    names: set[str | None] = set()
+    texts: list[str | None] = []
+    for table in schema.tables:
+        names |= {table.schema, table.name, *table.columns}
+        names |= {i.name for i in table.indexes} | {t.name for t in table.triggers}
+        for fk in table.foreign_keys:
+            names |= {fk.name, fk.ref_schema, fk.ref_table, *fk.ref_columns}
+        names.update(table.partition_of or (), *table.inherits)
+        names |= {g.role for g in table.grants} | {g.role for g in table.column_grants}
+        texts += [c.data_type for c in table.column_details]
+        for policy in table.policies:
+            names |= {policy.name, *policy.roles}
+            texts += [policy.using_sql, policy.with_check_sql]
+    for view in schema.views:
+        names |= {view.schema, view.name, *(g.role for g in view.grants)}
+        texts.append(view.definition)
+    for foreign in schema.foreign_tables:
+        names |= {foreign.schema, foreign.name, *(g.role for g in foreign.grants)}
+    for rule in schema.rules or ():
+        names |= {rule.schema, rule.relation, rule.name}
+        texts.append(rule.definition)
+    for f in schema.security_definer_functions:
+        names |= {f.schema_name, f.function_name}
+        texts += [f.signature, f.definition if bodies else None]
+    functions: tuple[SecdefFunction | ImmutableFunction | UserFunction, ...] = (
+        *schema.security_definer_functions,
+        *schema.immutable_functions,
+        *(schema.user_functions or ()),
+    )
+    if bodies:
+        texts += [f.body for f in functions if f.language in ("sql", "plpgsql")]
+    names = names.union(*(non_ascii_names(text) for text in texts if text))
+    long = sorted(n for n in names if n and len(n.encode(errors="replace")) > 63)
+    if long:
+        shown = ", ".join(map(repr, long[:3]))
+        more = f" and {len(long) - 3} more" if len(long) > 3 else ""
+        raise ValueError(
+            f"{source} uses names that are longer than 63 bytes in UTF8: "
+            f"{shown}{more}. pgrls reads SQL as UTF8, where Postgres cuts a "
+            "name at 63 bytes, and could take one for another. Use shorter "
+            "names there."
+        )
+
+
+def _with_names_folded(schema: Schema, folded: dict[int, str]) -> Schema:
+    """Of what a Schema holds, only function bodies are kept as written;
+    Postgres stores the rest parsed, and prints a non-ASCII name quoted."""
+
+    def fold(body: str) -> str:
+        return fold_names(body, folded)
+
+    return replace(
+        schema,
+        folds_non_ascii=True,
+        security_definer_functions=tuple(
+            replace(
+                f,
+                body=fold(f.body),
+                definition=f.definition
+                and f.definition.replace(f.body, fold(f.body)),
+            )
+            for f in schema.security_definer_functions
+        ),
+        immutable_functions=tuple(
+            replace(f, body=fold(f.body)) for f in schema.immutable_functions
+        ),
+        user_functions=schema.user_functions
+        and tuple(
+            replace(f, body=f.body and fold(f.body)) for f in schema.user_functions
+        ),
+    )
+
+
 def introspect(conn: psycopg.Connection, schemas: list[str]) -> Schema:
     """Build a Schema from `pg_catalog` for the given schema list.
 
     Raises ValueError if any requested schema does not exist on the
     connection, or if any requested schema is a Postgres-reserved
     schema (`pg_catalog`, `information_schema`, `pg_toast`,
-    `pg_temp_*`, `pg_toast_temp_*`).
+    `pg_temp_*`, `pg_toast_temp_*`), or if the database uses a name
+    pgrls would misread (`refuse_long_names`).
     """
+    schema = _introspect(conn, schemas)
+    encoding = conn.info.parameter_status("server_encoding")
+    if encoding not in ("UTF8", "SQL_ASCII"):
+        refuse_long_names(schema, f"This database, encoded in {encoding},", bodies=True)
+    folded = folded_letters(conn)
+    return _with_names_folded(schema, folded) if folded else schema
+
+
+def _introspect(conn: psycopg.Connection, schemas: list[str]) -> Schema:
     if not schemas:
         return Schema(tables=(), views=())
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import psycopg
@@ -645,6 +646,7 @@ class _FakeStmtConn:
     def __init__(self, ext_present, rows, raise_on_query=False):
         self._cur = _FakeStmtCursor(ext_present, rows, raise_on_query)
         self.rolled_back = False
+        self.info = SimpleNamespace(parameter_status=lambda name: "UTF8")
 
     def cursor(self, **kw):
         return self._cur
@@ -661,7 +663,9 @@ def test_collect_statements_none_when_view_unreadable() -> None:
     # Extension registered but the view query errors (search_path / perms):
     # roll back and degrade to None rather than let the error escape.
     conn = _FakeStmtConn(True, [], raise_on_query=True)
-    assert collect_statements(conn) is None
+    reasons: list[str] = []
+    assert collect_statements(conn, on_error=reasons.append) is None
+    assert len(reasons) == 1
     assert conn.rolled_back is True
 
 

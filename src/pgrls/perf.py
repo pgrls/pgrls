@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import html
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -47,6 +48,7 @@ from pgrls._html_common import html_page, resolve_generated_at, to_iso_z
 from pgrls._render_common import make_dispatcher, pluralize, render_text_table
 from pgrls.ast_utils import extract_range_vars
 from pgrls.formatters._common import gfm_inline_code, safe_location
+from pgrls.introspect import fold_names, folded_letters
 from pgrls.model import Schema
 
 _PERF_CSS = """    tr:nth-child(even) td { background: #0d1117; }
@@ -215,6 +217,7 @@ _STATEMENTS_SQL = """
 SELECT query, calls, total_exec_time, mean_exec_time, rows
 FROM pg_stat_statements
 WHERE query IS NOT NULL
+  AND dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
 ORDER BY total_exec_time DESC
 LIMIT %s
 """
@@ -238,12 +241,16 @@ def _relations_in(query: str) -> frozenset[tuple[str | None, str]]:
 
 
 def collect_statements(
-    conn: psycopg.Connection, *, limit: int = 1000
+    conn: psycopg.Connection,
+    *,
+    limit: int = 1000,
+    on_error: Callable[[str], None] = lambda reason: None,
 ) -> list[StatementStat] | None:
     """Read ``pg_stat_statements``, parsing each query for referenced tables.
 
     Returns ``None`` when the extension isn't available — not installed, or
-    registered but unreadable (search_path / privileges). The caller treats
+    registered but unreadable (search_path / privileges / a statement this
+    database's encoding cannot hold), which `on_error` is told. The caller treats
     ``None`` as "no statement-level data" and degrades to the table-level
     report; an empty list means the extension is present but recorded
     nothing. Ordered by total execution time descending.
@@ -257,9 +264,11 @@ def collect_statements(
         try:
             cur.execute(_STATEMENTS_SQL, (limit,))
             rows = cur.fetchall()
-        except psycopg.Error:
+        except psycopg.Error as exc:
             conn.rollback()
+            on_error(str(exc).partition("\n")[0])
             return None
+    folded = folded_letters(conn)
     return [
         StatementStat(
             query=row["query"],
@@ -267,7 +276,7 @@ def collect_statements(
             total_exec_ms=row["total_exec_time"],
             mean_exec_ms=row["mean_exec_time"],
             rows=row["rows"],
-            tables=_relations_in(row["query"]),
+            tables=_relations_in(fold_names(row["query"], folded)),
         )
         for row in rows
     ]

@@ -179,7 +179,7 @@ def build_schema_from_migrations(
     try:
         url = pg.get_connection_url(driver=None)
         try:
-            with psycopg.connect(url, autocommit=True) as conn, conn.cursor() as cur:
+            with psycopg.connect(url, autocommit=True, client_encoding="utf8") as conn, conn.cursor() as cur:
                 if roles:
                     from psycopg import sql as _sql
 
@@ -224,7 +224,7 @@ def build_schema_from_migrations(
                             f"migration {path} failed to apply: {exc}"
                         ) from exc
                     verbose_log(f"applied {path}")
-            with psycopg.connect(url) as conn:
+            with psycopg.connect(url, client_encoding="utf8") as conn:
                 schema = introspect(conn, schemas=schemas)
         except EphemeralError:
             raise

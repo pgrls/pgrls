@@ -61,7 +61,7 @@ class PgrlsTestClient:
 
         The connection closes when the context exits.
         """
-        with psycopg.connect(database_url) as conn:
+        with psycopg.connect(database_url, client_encoding="utf8") as conn:
             yield cls(conn)
 
     @contextmanager
