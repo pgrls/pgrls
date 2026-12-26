@@ -10,6 +10,8 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+## [0.60.1] - 2026-12-25
+
 ### Fixed
 - **pgrls works on databases that are not UTF8.** On a `SQL_ASCII` database
   every command crashed with a `TypeError`; on a `LATIN1` one every command
