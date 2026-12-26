@@ -10,7 +10,9 @@ tests in `test_cli_apply.py` rather than re-mocked here.
 from __future__ import annotations
 
 import os
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 from pgrls.diff import _apply_cache
 
@@ -339,3 +341,30 @@ def test_commit_baseline_swallows_docker_error(monkeypatch):
         )
         == "daemon unhappy"
     )
+
+
+@pytest.mark.parametrize(
+    "failures, expected, attempts",
+    [(1, None, 2), (2, "lease does not exist", 2)],
+)
+def test_commit_baseline_tries_once_more_when_docker_refuses(
+    monkeypatch, failures, expected, attempts
+):
+    """An image prune anywhere on the machine makes a commit under way fail,
+    and testcontainers prunes about 10 s after any session ends. It is over by
+    the second try; a second refusal is something else and is reported."""
+    import docker
+    from docker.errors import APIError
+
+    client = MagicMock()
+    commit = client.containers.get.return_value.commit
+    commit.side_effect = [APIError("lease does not exist")] * failures + [None]
+    monkeypatch.setattr(docker, "from_env", lambda: client)
+
+    assert (
+        _apply_cache.commit_baseline(
+            container_id="abc123", tag="pgrls-baseline:abcdef0123456789"
+        )
+        == expected
+    )
+    assert commit.call_count == attempts

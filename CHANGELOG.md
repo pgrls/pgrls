@@ -10,6 +10,12 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+### Fixed
+- `pgrls diff --apply` tries a second time to save its cached baseline when
+  Docker refuses the first. A testcontainers run that ended about 10 seconds
+  earlier (a previous `diff --apply` counts) makes Docker drop a save in
+  progress, so the next run restored the baseline again.
+
 ## [0.60.1] - 2026-12-25
 
 ### Fixed

@@ -205,6 +205,7 @@ def commit_baseline(*, container_id: str, tag: str) -> str | None:
     """
     try:
         import docker
+        from docker.errors import APIError
     except ImportError:
         return "the docker SDK is not installed"
 
@@ -212,13 +213,24 @@ def commit_baseline(*, container_id: str, tag: str) -> str | None:
     try:
         client = docker.from_env()
         container = client.containers.get(container_id)
-        container.commit(
-            repository=repo,
-            tag=tag_part,
-            # Label so `docker image prune --filter label=…`
-            # finds these without false-positives on user images.
-            conf={"Labels": {CACHE_LABEL_KEY: CACHE_LABEL_VALUE}},
-        )
+        for last_try in (False, True):
+            try:
+                container.commit(
+                    repository=repo,
+                    tag=tag_part,
+                    # Label so `docker image prune --filter label=…`
+                    # finds these without false-positives on user images.
+                    conf={"Labels": {CACHE_LABEL_KEY: CACHE_LABEL_VALUE}},
+                )
+                break
+            except APIError as exc:
+                # An image prune by any process on the machine makes a commit
+                # under way fail ("lease does not exist"), whatever it prunes,
+                # and testcontainers' reaper runs one about 10 s after every
+                # session ends, an earlier `diff --apply` included.
+                if last_try:
+                    raise
+                logger.debug("docker commit %r failed, retrying: %s", tag, exc)
         logger.debug("Committed baseline cache: %s", tag)
         return None
     except Exception as exc:  # noqa: BLE001
