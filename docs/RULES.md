@@ -3789,8 +3789,29 @@ clause** — the `USING` of a SELECT/UPDATE/DELETE/ALL policy, the `WITH CHECK` 
 an INSERT policy — has a non-trivial predicate that does not reference
 `bucket_id`. Checking the row-reach clause specifically catches an `ALL` policy
 that scopes the bucket only in `WITH CHECK` while its `USING` reads across every
-bucket; the converse (bucket-scoped `USING`, unscoped `WITH CHECK`) is a
-cross-bucket *write* footgun left to recall.
+bucket.
+
+It also fires on the converse: `USING` names the bucket, and an explicit
+`WITH CHECK`, which replaces it for the new row, does not.
+
+```sql
+-- FOOTGUN: reads stay in `avatars`, but an INSERT can target any bucket.
+CREATE POLICY user_files ON storage.objects FOR ALL TO authenticated
+    USING (bucket_id = 'avatars' AND owner_id = auth.uid()::text)
+    WITH CHECK (owner_id = auth.uid()::text);
+```
+
+It reports this only where Postgres lets the write through:
+
+* `FOR ALL`: an `INSERT` without `RETURNING` is checked against `WITH CHECK`
+  alone, so it can put an object in any bucket.
+* `FOR UPDATE`: an `UPDATE` with a `WHERE` also checks the new row against the
+  read policies, so it can move an object only to a bucket that another `SELECT`
+  or `ALL` policy lets the same role read. SEC050 fires when such a policy names
+  no bucket or a different one. Without it, only an `UPDATE` that reads no column
+  (`UPDATE storage.objects SET bucket_id = 'x'`) gets through, and SEC050 stays
+  silent, as [SEC040](#rule-sec040) does. It also stays silent when it cannot
+  tell which buckets a policy names, for example one read from a setting.
 
 It is deliberately narrow to stay low-FP:
 
@@ -3800,7 +3821,9 @@ It is deliberately narrow to stay low-FP:
   subtler case of a policy that scopes by *something*, just not by bucket.
 * If any **restrictive** policy on `storage.objects` constrains `bucket_id`,
   the table is bucket-floored regardless of the permissive policies, so SEC050
-  stays silent.
+  does not report the row-reach clause. For the write side, the restrictive
+  policy must cover the command and the role, and name the bucket in the clause
+  that checks the new row.
 * It only examines `storage.objects` (the Supabase convention), so a database
   with no `storage` schema produces no findings — the same "don't flood every
   project" discipline as [SEC044](#rule-sec044) / [SEC048](#rule-sec048).
@@ -3811,8 +3834,8 @@ It is deliberately narrow to stay low-FP:
 > ["public", "storage"]` in `pgrls.toml`).
 
 **Remediation.** Add a `bucket_id = '<bucket>'` predicate to the policy's
-row-reach clause (the recommended Supabase pattern pairs it with a
-`storage.foldername(name)` path check). There is no auto-fix — pgrls cannot know
+row-reach clause, and to its `WITH CHECK` if it has one (the recommended Supabase
+pattern pairs it with a `storage.foldername(name)` path check). There is no auto-fix — pgrls cannot know
 which bucket the policy is meant to confine. Pure rule logic over already-
 captured policy data; no introspection or snapshot change.
 
