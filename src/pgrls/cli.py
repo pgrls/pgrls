@@ -4650,7 +4650,8 @@ def _identity_columns_from_config(config_path: str | None) -> frozenset[str] | N
         "demonstrating the leak per --mode: reading the counterexample row back "
         "as an anonymous (anon) or different-tenant (cross-tenant) session, or "
         "(write) INSERTing a row stamped for another tenant and observing it "
-        "admitted. Not supported with --mode anon-write, --mode escalation (use --probe) or "
+        "admitted, or (anon-write) running each leaking command as an anonymous "
+        "session. Not supported with --mode escalation (use --probe) or "
         "--mode reachability (the leak is a view path; the DETAIL column names "
         "the view to query)."
     ),
@@ -4679,7 +4680,7 @@ def _identity_columns_from_config(config_path: str | None) -> frozenset[str] | N
         "leaks live to a reproduced leak. Exits non-zero on any mismatch or "
         "live-confirmed leak. Requires a live --database-url and a connection "
         "that can create a role (CREATEROLE / superuser); abstains cleanly "
-        "otherwise. Not supported with --emit-repro (run them separately) or with --mode anon-write / reachability (rejected; those modes report the static verdict only)."
+        "otherwise. Not supported with --emit-repro (run them separately) or with --mode reachability (rejected; it reports the static verdict only)."
     ),
 )
 @click.option(
@@ -4764,9 +4765,9 @@ def verify(
     counterexample row back as an anonymous (`anon`) or different-tenant
     (`cross-tenant`) session, or — `--mode write` — as tenant A INSERTing a row
     stamped for tenant B and observing it admitted (rejected once the WITH CHECK
-    is fixed). The proof, made reproducible (re-running won't clobber a
+    is fixed), or — `--mode anon-write` — running each leaking command as an
+    anonymous session. The proof, made reproducible (re-running won't clobber a
     hand-edited reproduction unless `--force`). Not supported with `--mode
-    anon-write`, `--mode
     escalation` (use `--probe`) or `--mode reachability` (the leak is a view
     path — the DETAIL names the view to query). See the README for scope.
 
@@ -4774,7 +4775,8 @@ def verify(
     database: it connects as the threat-model session, seeds a throwaway row,
     runs the real query, and diffs the observed behavior against the Z3 verdict
     — all inside a transaction that is rolled back, so nothing is committed. It
-    reports AGREE / MISMATCH / LEAK CONFIRMED per table and, crucially, upgrades
+    reports AGREE / MISMATCH / LEAK CONFIRMED per table (per command under
+    `--mode anon-write`) and, crucially, upgrades
     an UNVERIFIED policy that turns out to leak live into a reproduced leak.
     With `--probe`, `pgrls verify` exits non-zero on any proof↔reality mismatch
     or live-confirmed leak. `--probe` only ever ADDS evidence, so it is never
@@ -4805,11 +4807,6 @@ def verify(
             "--emit-repro is not supported with --mode reachability (the leak "
             "is a view path, not a policy predicate; the DETAIL column names "
             "the view to query)."
-        )
-    if mode == "anon-write" and (probe or emit_repro_dir is not None):
-        raise click.UsageError(
-            f"{'--probe' if probe else '--emit-repro'} is not supported with "
-            "--mode anon-write yet; the mode reports the static verdict only."
         )
     if mode == "reachability" and probe:
         raise click.UsageError(

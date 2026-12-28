@@ -357,6 +357,21 @@ _SARIF_RULE_TITLE: dict[Mode, str] = {
 
 
 @dataclass(frozen=True)
+class AnonWritePath:
+    """How a leaking anonymous write gets through: who runs it, and which
+    policy lets which row past each check. `--probe` replays it live and
+    `--emit-repro` writes it down; a witness reads as in `PolicyProof`."""
+
+    role: str  # an anonymous role, or PUBLIC: a role with no other rights
+    gucs: GucState
+    anon_key: bool  # the Supabase anon-key session, not the JWT-less one
+    # (policy, witness) of the row already there (None for an INSERT) and of
+    # the row the write leaves behind (None for a DELETE).
+    existing: tuple[str, dict[str, object] | None] | None
+    new: tuple[str, dict[str, object] | None] | None
+
+
+@dataclass(frozen=True)
 class PolicyProof:
     """The verdict for one permissive read policy."""
 
@@ -365,6 +380,7 @@ class PolicyProof:
     witness: dict[str, object] | None  # leak only: row, or {} = "all rows"
     reason: str | None  # unverified only: why no claim was made
     command: str | None = None  # anon-write only: INSERT / UPDATE / DELETE
+    path: AnonWritePath | None = None  # anon-write leak only
 
 
 @dataclass(frozen=True)
@@ -1083,24 +1099,26 @@ def _anon_write_side(
 
 
 def _anon_write_proofs(
-    operation: str, sides: dict[str, list[_Side]]
+    operation: str,
+    sides: dict[str, list[_Side]],
+    sessions: list[tuple[str, GucState, bool]],
 ) -> list[PolicyProof]:
     """One proof per policy for `operation`.
 
     Permissive policies are OR-ed on each side separately, so an UPDATE may
     pass the existing-row check of one policy and the new-row check of another
     (measured on PG17). It goes through when, in ONE session, some policy
-    admits on every side; a policy leaks when it is part of that."""
-    one_side = next(iter(sides.values()))
-    names = [s.policy for s in one_side]
-    sessions = len(one_side[0].results)
+    admits on every side; a policy leaks when it is part of that. `sessions`
+    names the (role, settings, anon key) behind each result."""
+    names = [s.policy for s in next(iter(sides.values()))]
     proofs: list[PolicyProof] = []
     for name in names:
         verdict: Verdict = "isolated"
         witness: dict[str, object] | None = None
         reason: str | None = None
+        path: AnonWritePath | None = None
         fewest = 0
-        for i in range(sessions):
+        for i, (role, gucs, anon_key) in enumerate(sessions):
             open_ = {
                 side: [e for e in entries if e.results[i][0] == "leak"]
                 for side, entries in sides.items()
@@ -1114,10 +1132,17 @@ def _anon_write_proofs(
             if all(open_.values()) and any(
                 e.policy == name for entries in open_.values() for e in entries
             ):
-                # The row the command starts from, by this policy if it can.
-                first = next(iter(open_.values()))
-                entry = next((e for e in first if e.policy == name), first[0])
-                verdict, witness, reason = "leak", entry.results[i][1], None
+                # Each side by this policy if it can.
+                by = {
+                    side: next((e for e in entries if e.policy == name), entries[0])
+                    for side, entries in open_.items()
+                }
+                rows = {side: (e.policy, e.results[i][1]) for side, e in by.items()}
+                # The witness is the row the command starts from.
+                verdict, witness, reason = "leak", next(iter(rows.values()))[1], None
+                path = AnonWritePath(
+                    role, gucs, anon_key, rows.get("existing"), rows.get("new")
+                )
                 break
             mine = [
                 e for entries in maybe.values() for e in entries if e.policy == name
@@ -1137,7 +1162,7 @@ def _anon_write_proofs(
                 reason = entry.reasons[i]
                 if entry.policy != name:
                     reason = f"policy {entry.policy}: {reason}"
-        proofs.append(PolicyProof(name, verdict, witness, reason, operation))
+        proofs.append(PolicyProof(name, verdict, witness, reason, operation, path))
     return proofs
 
 
@@ -1199,7 +1224,11 @@ def build_anon_write(
                     ]
                     for side in _OPERATION_SIDES[operation]
                 }
-                proofs += _anon_write_proofs(operation, sides)
+                proofs += _anon_write_proofs(
+                    operation,
+                    sides,
+                    [(role, *session) for role in sorted(roles) for session in sessions],
+                )
         tables.append(
             TableVerdict(
                 table.qualified_name,

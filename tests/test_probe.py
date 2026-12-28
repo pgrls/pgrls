@@ -1156,3 +1156,326 @@ def test_write_probe_exercises_the_old_row_delete_gate(
         "the old-row DELETE gate admits every row; the probe must reproduce it"
     )
     assert probe.has_confirmed_leak
+
+
+# --- anon-write ------------------------------------------------------------
+
+_ANON_SETUP = (
+    "DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object "
+    "THEN NULL; END $$;"
+    "CREATE SCHEMA IF NOT EXISTS auth; GRANT USAGE ON SCHEMA auth TO PUBLIC;"
+    "CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS "
+    "$$ SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid $$;"
+    "CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS "
+    "$$ SELECT NULLIF(current_setting('request.jwt.claim.role', true), '') $$;"
+)
+
+
+def _anon_write_schema(conn: psycopg.Connection, **tables: str):
+    """Each table as `columns | policy; policy; …`, with RLS on."""
+    conn.execute(_ANON_SETUP)
+    for name, spec in tables.items():
+        columns, _, policies = spec.partition("|")
+        conn.execute(
+            f"CREATE TABLE public.{name} ({columns});"
+            f"ALTER TABLE public.{name} ENABLE ROW LEVEL SECURITY;"
+        )
+        for policy in filter(None, (p.strip() for p in policies.split(";"))):
+            policy_name, _, rest = policy.partition(" ")
+            conn.execute(f"CREATE POLICY {policy_name} ON public.{name} {rest}")
+    return introspect(conn, schemas=["public"])
+
+
+def _anon_write_probe(pg_url: str, schema_obj, **kwargs) -> dict[tuple[str, str], tuple]:
+    verification = build_verification(
+        schema_obj, mode="anon-write", anon_roles=kwargs.get("anon_roles")
+    )
+    with _tx(pg_url) as conn:
+        probe = run_probe(conn, schema_obj, verification, mode="anon-write", **kwargs)
+    return {
+        (r.qualified_name.partition(".")[2], r.command): (
+            r.static_verdict, r.agreement, r.detail,
+        )
+        for r in probe.results
+    }
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_has_a_result_per_command(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    # Anyone may send the form and, by mistake, empty the table. No SELECT
+    # policy and no grant: policies are judged alone.
+    schema = _anon_write_schema(
+        pg_conn,
+        form=(
+            "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text NOT NULL,"
+            " owner uuid, size int GENERATED ALWAYS AS (length(body)) STORED"
+            "| send FOR INSERT WITH CHECK (body <> '')"
+            "; mine FOR UPDATE USING (owner = auth.uid())"
+            "; del FOR DELETE USING (auth.uid() IS NULL OR owner = auth.uid())"
+        ),
+        closed="id int",
+    )
+    pg_conn.execute("INSERT INTO form (body) VALUES ('real'), ('rows')")
+    found = _anon_write_probe(pg_url, schema)
+    assert {k: v[:2] for k, v in found.items()} == {
+        ("form", "INSERT"): ("leak", "leak_confirmed"),
+        ("form", "UPDATE"): ("isolated", "agree"),
+        ("form", "DELETE"): ("leak", "leak_confirmed"),
+        ("closed", None): ("isolated", "skipped"),
+    }
+    assert found["form", "DELETE"][2].endswith("(as anon)")
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_leaves_real_rows_and_grants_alone(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    schema = _anon_write_schema(pg_conn, t="id int, body text | p USING (true)")
+    pg_conn.execute("INSERT INTO t VALUES (1, 'real')")
+
+    def state():
+        return pg_conn.execute(
+            "SELECT (SELECT array_agg(t::text) FROM t), relacl::text, "
+            "(SELECT array_agg(rolname::text ORDER BY 1) FROM pg_roles) "
+            "FROM pg_class WHERE oid = 't'::regclass"
+        ).fetchone()
+
+    before = state()
+    # Another session holds the real row: the probe must not wait for it.
+    with _tx(pg_url) as holder:
+        holder.execute("SELECT 1 FROM t FOR UPDATE")
+        verification = build_verification(schema, mode="anon-write")
+        with _tx(pg_url) as conn:
+            conn.execute("SET lock_timeout = '2s'")
+            probe = run_probe(conn, schema, verification, mode="anon-write")
+        holder.rollback()
+    assert [r.agreement for r in probe.results] == ["leak_confirmed"] * 3
+    assert state() == before
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_updates_through_two_policies(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    schema = _anon_write_schema(
+        pg_conn,
+        t=(
+            "id int, state text"
+            "| a FOR UPDATE USING (state = 'draft') WITH CHECK (false)"
+            "; b FOR UPDATE USING (false) WITH CHECK (state = 'sent')"
+        ),
+    )
+    assert _anon_write_probe(pg_url, schema)["t", "UPDATE"][:2] == (
+        "leak", "leak_confirmed",
+    )
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_tries_every_anonymous_session(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    # `k` leaks only to the anon key, `z` only while no claim was ever set.
+    schema = _anon_write_schema(
+        pg_conn,
+        k="id int | p FOR DELETE USING (auth.role() = 'anon')",
+        z="id int | p FOR DELETE USING "
+        "(current_setting('request.jwt.claims', true) IS NULL)",
+    )
+    found = _anon_write_probe(pg_url, schema)
+    assert found["k", "DELETE"][:2] == ("leak", "leak_confirmed")
+    assert found["k", "DELETE"][2].endswith("(as anon with the anon key)")
+    assert found["z", "DELETE"][:2] == ("leak", "leak_confirmed")
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_runs_as_the_anonymous_role_itself(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    schema = _anon_write_schema(
+        pg_conn,
+        yes="id int | p FOR DELETE USING (current_user = 'anon')",
+        no="id int | p FOR DELETE USING (current_user <> 'anon')",
+    )
+    found = _anon_write_probe(pg_url, schema, anon_roles={"anon"})
+    assert found["yes", "DELETE"][:2] == ("unverified", "leak_confirmed")
+    assert found["no", "DELETE"][:2] == ("unverified", "skipped")
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_does_not_merge_two_anonymous_roles(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    pg_conn.execute("DROP ROLE IF EXISTS web_anon; CREATE ROLE web_anon NOLOGIN")
+    try:
+        schema = _anon_write_schema(
+            pg_conn,
+            t=(
+                "id int"
+                "| a FOR UPDATE TO anon USING (true) WITH CHECK (false)"
+                "; b FOR UPDATE TO web_anon USING (false) WITH CHECK (true)"
+            ),
+        )
+        found = _anon_write_probe(pg_url, schema, anon_roles={"anon", "web_anon"})
+        assert found["t", "UPDATE"][:2] == ("isolated", "agree")
+    finally:
+        pg_conn.execute("DROP TABLE IF EXISTS t; DROP ROLE web_anon")
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_reports_drift_as_mismatch(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    schema = _anon_write_schema(
+        pg_conn,
+        tight="id int, o uuid | p FOR DELETE USING (o = auth.uid())",
+        fixed="id int | p FOR DELETE USING (true)",
+    )
+    pg_conn.execute("ALTER POLICY p ON tight USING (true)")
+    pg_conn.execute("ALTER POLICY p ON fixed USING (false)")
+    found = _anon_write_probe(pg_url, schema)
+    assert found["tight", "DELETE"][:2] == ("isolated", "mismatch")
+    assert "let the write through" in found["tight", "DELETE"][2]
+    assert found["fixed", "DELETE"][:2] == ("leak", "mismatch")
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_abstains_when_the_outcome_says_nothing(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    schema = _anon_write_schema(
+        pg_conn,
+        checked="id int, o text NOT NULL CHECK (o <> '') | p USING (true)",
+        dropped="id int | p USING (true)",
+        opaque="id int | p FOR INSERT WITH CHECK (id IN (SELECT id FROM dropped))",
+        when_="id int, at timestamptz | p FOR DELETE USING (at > now())",
+    )
+    pg_conn.execute(
+        "CREATE FUNCTION nope() RETURNS trigger LANGUAGE plpgsql AS "
+        "$$ BEGIN RETURN NULL; END $$;"
+        "CREATE TRIGGER n BEFORE INSERT OR DELETE ON dropped FOR EACH ROW "
+        "EXECUTE FUNCTION nope()"
+    )
+    schema = introspect(pg_conn, schemas=["public"])
+    found = _anon_write_probe(pg_url, schema)
+    assert found["checked", "INSERT"][1] == "abstained"
+    assert "check constraint" in found["checked", "INSERT"][2]
+    assert "cannot seed a row" in found["checked", "DELETE"][2]
+    assert "dropped the INSERT" in found["dropped", "INSERT"][2]
+    assert "it did not stay" in found["dropped", "DELETE"][2]
+    # Not an RLS refusal, though the SQLSTATE is the same.
+    assert found["opaque", "INSERT"][1] == "abstained"
+    assert "permission denied" in found["opaque", "INSERT"][2]
+    assert found["when_", "DELETE"][:2] == ("leak", "abstained")
+    assert "conditional" in found["when_", "DELETE"][2]
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_names_a_restrictive_policy_the_proof_skips(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    pg_conn.execute("DROP ROLE IF EXISTS pgrls_grp; CREATE ROLE pgrls_grp NOLOGIN")
+    try:
+        schema = _anon_write_schema(
+            pg_conn,
+            t="id int | p FOR DELETE TO pgrls_grp USING (true)"
+            "; r AS RESTRICTIVE FOR DELETE TO anon USING (false)",
+        )
+        pg_conn.execute("GRANT pgrls_grp TO anon")
+        schema = introspect(pg_conn, schemas=["public"])
+        static, agreement, detail = _anon_write_probe(pg_url, schema)["t", "DELETE"]
+        assert (static, agreement) == ("leak", "abstained")
+        assert "does not count the restrictive r" in detail
+    finally:
+        pg_conn.execute("DROP TABLE IF EXISTS t; DROP ROLE pgrls_grp")
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_with_settings_on_one_login_path(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    # `anon` may log in itself (no settings) or through the gateway role, and
+    # a custom setting cannot be unset once written.
+    pg_conn.execute(_ANON_SETUP)
+    pg_conn.execute(
+        "DROP ROLE IF EXISTS pgrls_gate; CREATE ROLE pgrls_gate LOGIN IN ROLE anon;"
+        "ALTER ROLE pgrls_gate SET pgrst.db_schemas = 'public';"
+        "ALTER ROLE pgrls_gate SET app.open = 'on'"
+    )
+    try:
+        schema = _anon_write_schema(
+            pg_conn,
+            own="id int, o uuid | p FOR DELETE USING (o = auth.uid())",
+            gate="id int | p FOR DELETE USING "
+            "(current_setting('app.open', true) = 'on')",
+            shut="id int | p FOR DELETE USING "
+            "(current_setting('app.open', true) = 'off')",
+        )
+        found = _anon_write_probe(pg_url, schema)
+        assert found["own", "DELETE"][:2] == ("isolated", "agree")
+        assert found["gate", "DELETE"][:2] == ("leak", "leak_confirmed")
+        assert found["shut", "DELETE"][:2] == ("isolated", "abstained")
+        assert "app.open cannot be unset" in found["shut", "DELETE"][2]
+    finally:
+        pg_conn.execute("DROP ROLE pgrls_gate")
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_exempt_role_and_no_createrole(
+    pg_url: str, pg_conn: psycopg.Connection
+) -> None:
+    schema = _anon_write_schema(pg_conn, t="id int | p USING (true)")
+    exempt = Verification(
+        (
+            TableVerdict(
+                "public.t", "leak", None, (PolicyProof("role:anon", "leak", {}, None),)
+            ),
+        ),
+        "anon-write",
+    )
+    with _tx(pg_url) as conn:
+        [r] = run_probe(conn, schema, exempt, mode="anon-write").results
+    assert (r.agreement, r.command) == ("abstained", None)
+    assert "exempt" in r.detail
+    with _tx(pg_url) as conn:
+        conn.execute("SET ROLE anon")
+        [r] = run_probe(conn, schema, exempt, mode="anon-write").results
+    assert "cannot create probe role" in r.detail
+
+
+@requires_docker
+@requires_z3
+def test_anon_write_probe_cli(pg_url: str, pg_conn: psycopg.Connection) -> None:
+    _anon_write_schema(
+        pg_conn, form="id int | p FOR INSERT WITH CHECK (true); q USING (false)"
+    )
+    args = ["verify", "--mode", "anon-write", "--probe", "--database-url", pg_url]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 1, result.output
+    assert "public.form (INSERT)" in result.output
+    assert "1 table probed, per command: 2 agree, 0 mismatch, 1 leak" in result.output
+    payload = json.loads(CliRunner().invoke(main, [*args, "--format", "json"]).stdout)
+    assert payload["summary"]["tables"] == 1
+    assert [(t["command"], t["observed"]) for t in payload["tables"]] == [
+        ("INSERT", "write_admitted"),
+        ("UPDATE", "write_rejected"),
+        ("DELETE", "write_rejected"),
+    ]
+    sarif = json.loads(CliRunner().invoke(main, [*args, "--format", "sarif"]).stdout)
+    [found] = sarif["runs"][0]["results"]
+    assert found["ruleId"] == "pgrls-probe-anon-write"
+    assert "public.form (INSERT): LEAK CONFIRMED" in found["message"]["text"]
+    pg_conn.execute("DROP POLICY p ON public.form")
+    assert CliRunner().invoke(main, [*args, "--strict"]).exit_code == 0

@@ -10,6 +10,21 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+### Added
+- **`pgrls verify --mode anon-write` supports `--probe` and `--emit-repro`.**
+  `--probe` runs the `INSERT`, `UPDATE` and `DELETE` as each anonymous session
+  on the live database, rolls back, and compares every command with its
+  verdict. An `UPDATE` or `DELETE` touches only the row the probe seeded.
+  `--emit-repro` writes a script and a test per leaking command, with both
+  policies where an `UPDATE` needs two. JSON results of this mode have a
+  `command`; the SARIF rule is `pgrls-probe-anon-write`.
+
+### Fixed
+- `--probe` and `--emit-repro` work for a policy such as `body <> ''`. The
+  row the proof names holds a NUL character, which Postgres text cannot store,
+  so the probe abstained and the generated script failed; they now use
+  ordinary text.
+
 ## [0.60.1] - 2026-12-25
 
 ### Fixed
