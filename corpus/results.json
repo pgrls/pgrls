@@ -1,10 +1,10 @@
 {
   "pgrls_version": "0.60.1",
   "totals": {
-    "cases": 46,
-    "positive": 23,
-    "negative": 23,
-    "tp": 33,
+    "cases": 80,
+    "positive": 40,
+    "negative": 40,
+    "tp": 52,
     "fp": 0,
     "fn": 0,
     "precision": 1.0,
@@ -485,6 +485,350 @@
     },
     {
       "name": "sec040-read-team-write-own-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec007-no-restrictive-floor",
+      "kind": "positive",
+      "expect": [
+        "SEC007"
+      ],
+      "fired": [
+        "SEC007"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec007-read-only-floor-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec009-policies-never-written",
+      "kind": "positive",
+      "expect": [
+        "SEC009"
+      ],
+      "fired": [
+        "SEC009"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec009-insert-only-drop-box-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec012-only-restrictive",
+      "kind": "positive",
+      "expect": [
+        "SEC012"
+      ],
+      "fired": [
+        "SEC012"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec012-one-permissive-among-restrictive-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec019-setting-without-missing-ok",
+      "kind": "positive",
+      "expect": [
+        "SEC019"
+      ],
+      "fired": [
+        "SEC019"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec019-own-function-same-name-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec021-seed-tenant-literal",
+      "kind": "positive",
+      "expect": [
+        "SEC021"
+      ],
+      "fired": [
+        "SEC021"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec021-nil-id-fallback-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec022-write-policies-missing",
+      "kind": "positive",
+      "expect": [
+        "SEC022"
+      ],
+      "fired": [
+        "SEC022"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec022-append-only-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec024-setting-prefix-dropped",
+      "kind": "positive",
+      "expect": [
+        "SEC024"
+      ],
+      "fired": [
+        "SEC024"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec024-prefix-added-by-expression-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec025-membership-table-without-rls",
+      "kind": "positive",
+      "expect": [
+        "SEC001",
+        "SEC025"
+      ],
+      "fired": [
+        "SEC001",
+        "SEC025"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec025-membership-table-with-rls-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec027-user-column-not-scoped",
+      "kind": "positive",
+      "expect": [
+        "SEC027"
+      ],
+      "fired": [
+        "SEC027"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec027-user-column-in-restrictive-policy-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec030-nullable-tenant-column",
+      "kind": "positive",
+      "expect": [
+        "SEC030"
+      ],
+      "fired": [
+        "SEC030"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec030-nullable-filter-column-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec034-email-as-key",
+      "kind": "positive",
+      "expect": [
+        "SEC034"
+      ],
+      "fired": [
+        "SEC034"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec034-email-column-not-the-key-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec035-global-unique-slug",
+      "kind": "positive",
+      "expect": [
+        "SEC035"
+      ],
+      "fired": [
+        "SEC035"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec035-tenant-last-in-unique-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec036-any-admin-exists",
+      "kind": "positive",
+      "expect": [
+        "SEC036"
+      ],
+      "fired": [
+        "SEC036"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec036-caller-bound-in-join-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec037-unknown-role-name",
+      "kind": "positive",
+      "expect": [
+        "PERF001",
+        "SEC037"
+      ],
+      "fired": [
+        "PERF001",
+        "SEC037"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec037-unknown-word-in-own-column-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "perf002-random-sample",
+      "kind": "positive",
+      "expect": [
+        "PERF002"
+      ],
+      "fired": [
+        "PERF002"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "perf002-now-is-stable-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "perf004-lower-on-column",
+      "kind": "positive",
+      "expect": [
+        "PERF004"
+      ],
+      "fired": [
+        "PERF004"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "perf004-lower-on-value-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "hyg003-policy-created-twice",
+      "kind": "positive",
+      "expect": [
+        "HYG003"
+      ],
+      "fired": [
+        "HYG003"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "hyg003-same-predicate-other-role-safe",
       "kind": "negative",
       "expect": [],
       "fired": [],

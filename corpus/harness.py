@@ -64,6 +64,9 @@ CREATE OR REPLACE FUNCTION auth.role() RETURNS TEXT LANGUAGE SQL STABLE
     AS $$ SELECT current_setting('request.jwt.claim.role', true) $$;
 CREATE OR REPLACE FUNCTION auth.jwt() RETURNS JSONB LANGUAGE SQL STABLE
     AS $$ SELECT current_setting('request.jwt.claims', true)::JSONB $$;
+CREATE OR REPLACE FUNCTION auth.email() RETURNS TEXT LANGUAGE SQL STABLE
+    AS $$ SELECT current_setting('request.jwt.claim.email', true) $$;
+CREATE TABLE IF NOT EXISTS auth.users (id UUID PRIMARY KEY, raw_app_meta_data JSONB);
 DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='app_authenticated')
     THEN CREATE ROLE app_authenticated NOLOGIN; END IF;
