@@ -9,9 +9,11 @@ looks at ``storage.objects``.
 """
 from __future__ import annotations
 
+import psycopg
 import pytest
 
 from pgrls.ast_utils import parse_expr
+from pgrls.introspect import introspect
 from pgrls.model import Policy, Schema, Table
 from pgrls.rules.sec050 import SEC050
 
@@ -140,23 +142,6 @@ def test_silent_insert_with_check_bucket() -> None:
     )
 
 
-def test_silent_all_using_bucket_with_check_owner() -> None:
-    # Read side is bucket-scoped; the unscoped WITH CHECK is an accepted
-    # cross-bucket *write* false negative (recall, not a flagged exposure).
-    assert (
-        _check(
-            _objects(
-                _policy(
-                    "bucket_id = 'x'",
-                    with_check="owner_id = auth.uid()",
-                    command="ALL",
-                )
-            )
-        )
-        == []
-    )
-
-
 def test_silent_restrictive_bucket_floor() -> None:
     # A restrictive bucket_id floor confines the whole table to a bucket.
     assert (
@@ -244,3 +229,189 @@ def test_metadata() -> None:
     assert rule.id == "SEC050"
     assert rule.severity == "warning"
     assert rule.title
+
+
+# --- write side: USING names the bucket, WITH CHECK does not -------------
+#
+# Each case is checked on Postgres as well: `writes` is what a caller can do
+# there with an INSERT, and with an UPDATE ... WHERE, that puts an object in
+# another bucket. The rule fires exactly when one of them gets through.
+
+_OWN = "owner_id = 'u'"
+_ALL = f"FOR ALL TO authenticated USING (bucket_id = 'a') WITH CHECK ({_OWN})"
+_UPD = f"FOR UPDATE TO authenticated USING (bucket_id = 'a') WITH CHECK ({_OWN})"
+_READ_A = "FOR SELECT TO authenticated USING (bucket_id = 'a')"
+_WRITE_CASES = {
+    # name: (policies, writes that get through, policies reported)
+    "all": ([_ALL], {"insert"}, ["p0"]),
+    "all_other_readable": (
+        [_ALL, "FOR SELECT TO authenticated USING (bucket_id = 'b')"],
+        {"insert", "update"}, ["p0"],
+    ),
+    "all_check_names_bucket": (
+        [_ALL[:-1] + " AND bucket_id = 'a')"], set(), [],
+    ),
+    "all_no_check": (["FOR ALL TO authenticated USING (bucket_id = 'a')"], set(), []),
+    "all_insert_floor": (
+        [_ALL, "AS RESTRICTIVE FOR INSERT TO authenticated WITH CHECK (bucket_id = 'a')"],
+        set(), [],
+    ),
+    "all_floor_reads_only": (
+        [_ALL, "AS RESTRICTIVE FOR SELECT TO authenticated USING (bucket_id = 'a')"],
+        {"insert"}, ["p0"],
+    ),
+    "all_floor_check_dropped": (
+        [_ALL, f"AS RESTRICTIVE FOR ALL USING (bucket_id = 'a') WITH CHECK ({_OWN})"],
+        {"insert"}, ["p0"],
+    ),
+    "all_floor_other_role": (
+        [_ALL, "AS RESTRICTIVE FOR ALL TO anon USING (bucket_id = 'a')"],
+        {"insert"}, ["p0"],
+    ),
+    "update_same_bucket_read": ([_UPD, _READ_A], set(), []),
+    "update_no_read": ([_UPD], set(), []),
+    "update_public_read": (
+        [_UPD, "FOR SELECT USING (true)"], {"update"}, ["p0"],
+    ),
+    "update_second_bucket_read": (
+        [_UPD, _READ_A, "FOR SELECT TO authenticated USING (bucket_id = 'b')"],
+        {"update"}, ["p0"],
+    ),
+    "update_bucket_list_read": (
+        [_UPD, "FOR SELECT TO authenticated USING (bucket_id IN ('a', 'b'))"],
+        {"update"}, ["p0"],
+    ),
+    "update_source_not_readable": (
+        [_UPD, "FOR SELECT TO authenticated USING (bucket_id = 'b')"], set(), [],
+    ),
+    "update_read_other_role": (
+        [_UPD, _READ_A, "FOR SELECT TO anon USING (bucket_id = 'b')"], set(), [],
+    ),
+    "update_public_policy_judged_per_role": (
+        [
+            "FOR UPDATE USING (bucket_id = 'a') WITH CHECK (name = 'n')",
+            "FOR SELECT TO authenticated USING (bucket_id IN ('a', 'b'))",
+            "AS RESTRICTIVE FOR UPDATE TO authenticated USING (bucket_id = 'a')",
+        ],
+        set(), [],
+    ),
+    "update_floor": (
+        [_UPD, "FOR SELECT USING (true)", "AS RESTRICTIVE FOR UPDATE USING (bucket_id = 'a')"],
+        set(), [],
+    ),
+    "update_read_floor": (
+        [_UPD, "FOR SELECT USING (true)", "AS RESTRICTIVE FOR SELECT USING (bucket_id = 'a')"],
+        set(), [],
+    ),
+    "check_reads_bucket_in_subselect": (
+        [
+            "FOR ALL TO authenticated USING (bucket_id = 'a') WITH CHECK "
+            "(EXISTS (SELECT 1 FROM storage.acl WHERE acl.bucket = objects.bucket_id))"
+        ],
+        set(), [],
+    ),
+    "check_reads_whole_row": (
+        [
+            "FOR ALL TO authenticated USING (bucket_id = 'a') "
+            "WITH CHECK (storage.ok(objects.*))"
+        ],
+        set(), [],
+    ),
+    "check_false": (
+        ["FOR ALL TO authenticated USING (bucket_id = 'a') WITH CHECK (false)"],
+        set(), [],
+    ),
+    "all_restrictive_bars_the_update": (
+        ["FOR ALL TO authenticated USING (bucket_id = 'a') WITH CHECK (owner_id = 'u')",
+         "FOR SELECT TO authenticated USING (true)",
+         "AS RESTRICTIVE FOR UPDATE TO authenticated USING (bucket_id = 'b')"
+         " WITH CHECK (owner_id = 'u')"],
+        {"insert"}, ["p0"],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", _WRITE_CASES)
+def test_write_side_matches_postgres(pg_conn: psycopg.Connection, case: str) -> None:
+    # Rolled back as a whole: roles outlive the per-test schema reset.
+    with pg_conn.transaction(force_rollback=True):
+        _check_write_case(pg_conn, case)
+
+
+def _check_write_case(pg_conn: psycopg.Connection, case: str) -> None:
+    policies, writes, reported = _WRITE_CASES[case]
+    pg_conn.execute(
+        """
+        DO $$ DECLARE r text; BEGIN
+            FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+                    EXECUTE 'CREATE ROLE ' || r;
+                END IF;
+            END LOOP;
+        END $$;
+        CREATE SCHEMA storage;
+        CREATE TABLE storage.acl (bucket text);
+        INSERT INTO storage.acl VALUES ('a');
+        CREATE TABLE storage.objects
+            (id int, bucket_id text, name text, owner_id text NOT NULL);
+        CREATE FUNCTION storage.ok(storage.objects) RETURNS boolean
+            LANGUAGE sql STABLE AS $$ SELECT $1.bucket_id = 'a' $$;
+        INSERT INTO storage.objects VALUES (1, 'a', 'n', 'u');
+        ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+        GRANT USAGE ON SCHEMA storage TO authenticated;
+        GRANT ALL ON ALL TABLES IN SCHEMA storage TO authenticated;
+        """
+    )
+    for i, policy in enumerate(policies):
+        pg_conn.execute(f"CREATE POLICY p{i} ON storage.objects {policy}".encode())
+    through = set()
+    for name, statement in (
+        ("insert", "INSERT INTO storage.objects VALUES (2, 'b', 'n', 'u')"),
+        ("update", "UPDATE storage.objects SET bucket_id = 'b' WHERE id = 1"),
+    ):
+        with pg_conn.transaction(force_rollback=True):
+            pg_conn.execute("SET LOCAL ROLE authenticated")
+            try:
+                with pg_conn.transaction():
+                    if pg_conn.execute(statement.encode()).rowcount:
+                        through.add(name)
+            except psycopg.errors.InsufficientPrivilege:
+                pass
+    assert through == writes
+    found = [
+        v for v in SEC050().check(introspect(pg_conn, schemas=["storage"]), {})
+        if "names the bucket in USING" in v.message
+    ]
+    assert [v.location for v in found] == [f"storage.objects.{p}" for p in reported]
+    for v in found:
+        assert ("INSERT an object" in v.message) == ("insert" in writes)
+        assert ("with an UPDATE" in v.message) == ("update" in writes)
+
+
+def test_write_side_abstains_when_the_buckets_are_not_known() -> None:
+    # The read policy names buckets, but not which: it may be the same one.
+    read = "bucket_id = current_setting('app.bucket')"
+    update = _policy("bucket_id = 'a'", with_check=_OWN, command="UPDATE")
+    assert _check(_objects(update, _policy(read, name="r"))) == []
+
+
+def test_write_side_check_true_is_left_to_sec020() -> None:
+    assert _check(_objects(_policy("bucket_id = 'a'", with_check="true", command="ALL"))) == []
+
+
+def test_write_side_message_and_allowlist() -> None:
+    policy = _policy("bucket_id = 'a'", with_check=_OWN, command="ALL")
+    [v] = _check(_objects(policy))
+    assert v.severity == "warning"
+    assert "INSERT an object into any bucket" in v.message
+    assert "WITH CHECK" in v.message
+    assert _check(_objects(policy), {"allowlist": ["storage.objects.p"]}) == []
+
+
+def test_write_side_reads_offline_in_lists() -> None:
+    # `IN (...)` as written in a migration, before pg_get_expr normalises it.
+    update = _policy("bucket_id IN ('a', 'b')", with_check=_OWN, command="UPDATE")
+    assert _check(_objects(update, _policy("bucket_id = 'b'", name="r"))) == []
+    [v] = _check(_objects(update, _policy("'b' = bucket_id OR true", name="r"),
+                          _policy("bucket_id IN ('b', 'c')", name="s")))
+    assert "bucket 'c'" in v.message

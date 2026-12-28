@@ -20,7 +20,7 @@ CREATE POLICY user_files ON storage.objects FOR SELECT TO authenticated
            AND (storage.foldername(name))[1] = auth.uid()::text);
 ```
 
-SEC050 has two emissions. The second is a per-TABLE ``info`` note, emitted
+SEC050 has three emissions. The last is a per-TABLE ``info`` note, emitted
 only on an offline input that carries Storage policies but no column list
 (the table is extension-managed in Supabase, so a migrations-only
 ``--sql-file`` has no ``CREATE TABLE`` for it): the rule cannot tell whether
@@ -31,9 +31,23 @@ CLEAN. The main emission fires (``warning``) once per permissive
 ``WITH CHECK`` of an INSERT policy — has a non-trivial predicate that does not
 reference ``bucket_id``. (Checking the row-reach clause specifically catches an
 ``ALL`` policy that scopes the bucket only in ``WITH CHECK`` while its ``USING``
-reads across every bucket; the converse — bucket-scoped ``USING`` with an
-unscoped ``WITH CHECK`` — is a cross-bucket *write* footgun left to recall.)
-It is deliberately narrow to stay low-FP:
+reads across every bucket.)
+
+The converse is the write-side emission: ``USING`` names the bucket and an
+explicit ``WITH CHECK``, which replaces it for the new row, does not. It fires
+only where Postgres lets the write through (measured):
+
+* ``FOR ALL`` — an ``INSERT`` without ``RETURNING`` is checked against
+  ``WITH CHECK`` alone, so it can put an object in any bucket.
+* ``FOR UPDATE`` — an ``UPDATE`` that reads a column (any ``WHERE``) also
+  checks the new row against the read policies. So it can move an object only
+  to a bucket that another ``SELECT`` / ``ALL`` policy for the same role lets
+  the caller read: one that names no bucket, or names a different one. With no
+  such policy only an ``UPDATE`` that reads no column gets through, and SEC050
+  stays silent, as SEC040 does. It also stays silent when it cannot tell which
+  buckets a policy names.
+
+Both emissions are deliberately narrow to stay low-FP:
 
 * A literal ``USING (true)`` / ``WITH CHECK (true)`` is ceded to
   [SEC008](#rule-sec008) / [SEC028](#rule-sec028) (the "admits everything"
@@ -41,8 +55,10 @@ It is deliberately narrow to stay low-FP:
   one) — this rule targets the subtler case of a policy that *does* scope by
   something, just not by bucket.
 * If any **restrictive** policy on ``storage.objects`` constrains ``bucket_id``,
-  the table is bucket-floored regardless of the permissive policies, so SEC050
-  stays silent.
+  the table is bucket-floored regardless of the permissive policies, so the
+  row-reach emission stays silent. The write-side one asks more: the
+  restrictive policy must cover the command and the role, and name the
+  bucket in the clause that checks the new row.
 * It only looks at ``storage.objects`` (the Supabase convention), so a database
   with no ``storage`` schema produces no findings. ``storage.buckets``
   (bucket-level RLS) is out of scope for this v1.
@@ -63,7 +79,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from pgrls.ast_utils import extract_column_refs, is_literal_true, own_column_ref
+from pglast.ast import A_ArrayExpr, A_Const, A_Expr, BoolExpr, ColumnRef, String, TypeCast
+from pglast.enums import A_Expr_Kind, BoolExprType
+
+from pgrls.ast_utils import (
+    extract_column_refs,
+    is_literal_false,
+    is_literal_true,
+    own_column_ref,
+)
 from pgrls.model import Policy, Schema, Table
 from pgrls.rules._allowlist import parse_policy_id_allowlist
 from pgrls.violations import Severity, Violation
@@ -107,6 +131,153 @@ def _command_clause(policy: Policy) -> Any:
     if policy.command == "INSERT":
         return policy.with_check_ast
     return policy.using_ast
+
+
+def _may_reference_bucket_id(ast: Any, sql: str | None, table: Table) -> bool:
+    """Could the predicate depend on the row's own ``bucket_id``, sub-selects
+    and whole-row references (``f(objects.*)``) included?"""
+    refs = extract_column_refs(ast)
+    return (
+        (table.name,) in refs
+        or f"{table.name}.*" in (sql or "")
+        or any(own_column_ref(ref, table) == _BUCKET_COLUMN for ref in refs)
+    )
+
+
+def _text_literal(node: Any) -> str | None:
+    while isinstance(node, TypeCast):
+        node = node.arg
+    if isinstance(node, A_Const) and isinstance(node.val, String):
+        return str(node.val.sval)
+    return None
+
+
+def _named_buckets(node: Any, table: Table) -> frozenset[str] | None:
+    """The buckets the predicate confines rows to, from a top-level
+    ``bucket_id = 'x'`` or ``bucket_id IN ('x', 'y')``; None when unknown."""
+    if isinstance(node, BoolExpr) and node.boolop == BoolExprType.AND_EXPR:
+        known = [
+            b for b in (_named_buckets(a, table) for a in node.args) if b is not None
+        ]
+        return frozenset.intersection(*known) if known else None
+    if not isinstance(node, A_Expr) or [n.sval for n in node.name or ()] != ["="]:
+        return None
+    left, right = node.lexpr, node.rexpr
+    if _is_bucket_id(right, table):
+        left, right = right, left
+    if not _is_bucket_id(left, table):
+        return None
+    if node.kind == A_Expr_Kind.AEXPR_OP:
+        values = [right]
+    elif node.kind in (A_Expr_Kind.AEXPR_OP_ANY, A_Expr_Kind.AEXPR_IN):
+        while isinstance(right, TypeCast):
+            right = right.arg
+        if isinstance(right, A_ArrayExpr):
+            right = right.elements
+        if not isinstance(right, (list, tuple)):
+            return None
+        values = list(right)
+    else:
+        return None
+    names = [_text_literal(v) for v in values]
+    return None if None in names else frozenset(n for n in names if n is not None)
+
+
+def _is_bucket_id(node: Any, table: Table) -> bool:
+    while isinstance(node, TypeCast):
+        node = node.arg
+    return isinstance(node, ColumnRef) and _references_bucket_id(node, table)
+
+
+def _applies_to(policy: Policy, role: str) -> bool:
+    return "PUBLIC" in policy.roles or role in policy.roles
+
+
+def _floored(table: Table, role: str, command: str) -> bool:
+    """Does a restrictive policy check the bucket of a row ``role`` writes with
+    ``command``? Reads count for UPDATE: they check the new row too."""
+    for floor in table.policies:
+        if floor.permissive or not _applies_to(floor, role):
+            continue
+        clauses = []
+        if floor.command in ("ALL", command):
+            if floor.with_check_ast is not None:
+                clauses.append((floor.with_check_ast, floor.with_check_sql))
+            else:
+                clauses.append((floor.using_ast, floor.using_sql))
+        if command == "UPDATE" and floor.command in ("ALL", "SELECT"):
+            clauses.append((floor.using_ast, floor.using_sql))
+        if any(_may_reference_bucket_id(ast, sql, table) for ast, sql in clauses):
+            return True
+    return False
+
+
+def _movable_to(policy: Policy, table: Table, role: str) -> set[str]:
+    """Where an ordinary UPDATE by ``role`` under ``policy`` can move an object
+    ("" for any bucket). Empty when the read policies keep it in its bucket,
+    when a restrictive policy bars the UPDATE, or when that is not known."""
+    source = _named_buckets(policy.using_ast, table)
+    for floor in table.policies:
+        if (
+            not floor.permissive
+            and floor.command in ("ALL", "UPDATE")
+            and _applies_to(floor, role)
+        ):
+            kept = _named_buckets(floor.using_ast, table)
+            if kept is not None and source is not None and not kept & source:
+                return set()  # no object of these buckets can be updated
+    sees_source = policy.command == "ALL"
+    targets: set[str] = set()
+    for reader in table.policies:
+        if (
+            not reader.permissive
+            or reader.command not in ("SELECT", "ALL")
+            or reader is policy
+            or reader.using_ast is None
+            or is_literal_false(reader.using_ast)
+            or not _applies_to(reader, role)
+        ):
+            continue
+        if not _may_reference_bucket_id(reader.using_ast, reader.using_sql, table):
+            return {""}
+        buckets = _named_buckets(reader.using_ast, table)
+        if buckets is None or source is None or buckets & source:
+            sees_source = True
+        if buckets is not None and source is not None:
+            targets |= buckets - source
+    return targets if sees_source else set()
+
+
+def _write_escape(policy: Policy, table: Table) -> str | None:
+    """How a policy whose USING names the bucket still lets a caller write an
+    object into another one, in words; None when it does not."""
+    check = policy.with_check_ast
+    if (
+        policy.command not in ("ALL", "UPDATE")
+        or check is None  # Postgres reuses USING
+        or is_literal_true(check)  # SEC020 territory
+        or is_literal_false(check)
+        or _may_reference_bucket_id(check, policy.with_check_sql, table)
+    ):
+        return None
+    roles = set(policy.roles)
+    if "PUBLIC" in roles:
+        # Every role, so also each one another policy singles out.
+        roles.update(r for p in table.policies for r in p.roles)
+    ways = []
+    if policy.command == "ALL" and not all(
+        _floored(table, role, "INSERT") for role in roles
+    ):
+        ways.append("INSERT an object into any bucket")
+    targets: set[str] = set()
+    for role in roles:
+        if not _floored(table, role, "UPDATE"):
+            targets |= _movable_to(policy, table, role)
+    if targets:
+        names = ", ".join(repr(t) for t in sorted(targets))
+        where = "any bucket" if "" in targets else f"bucket {names}"
+        ways.append(f"move an object to {where} with an UPDATE")
+    return " and ".join(ways) or None
 
 
 class SEC050:
@@ -157,11 +328,10 @@ class SEC050:
                 continue
             # A restrictive bucket_id floor confines the whole table to a
             # bucket regardless of the permissive policies — not cross-bucket.
-            if any(
+            floored = any(
                 (not p.permissive) and _policy_scopes_bucket(p, table)
                 for p in table.policies
-            ):
-                continue
+            )
             for policy in table.policies:
                 if not policy.permissive:
                     continue
@@ -174,13 +344,36 @@ class SEC050:
                     continue  # nothing to analyze
                 if is_literal_true(clause):
                     continue  # SEC008 / SEC028 territory
-                if _references_bucket_id(clause, table):
-                    continue  # the row-reach clause scopes bucket
                 pid = f"{table.qualified_name}.{policy.name}"
                 if pid in allowlist:
                     continue
-                out.append(self._violation(table, policy, pid))
+                if _references_bucket_id(clause, table):
+                    # The row-reach clause scopes the bucket; does the check on
+                    # the new row?
+                    escape = _write_escape(policy, table)
+                    if escape is not None:
+                        out.append(self._write_violation(table, policy, pid, escape))
+                elif not floored:
+                    out.append(self._violation(table, policy, pid))
         return out
+
+    def _write_violation(
+        self, table: Table, policy: Policy, pid: str, escape: str
+    ) -> Violation:
+        return Violation(
+            rule_id=self.id,
+            severity=self.severity,
+            title=self.title,
+            message=(
+                f"Policy {policy.name!r} on {table.qualified_name} "
+                f"({policy.command}) names the bucket in USING but not in WITH "
+                "CHECK, which replaces USING for the new row, so a caller can "
+                f"{escape}. Repeat the `{_BUCKET_COLUMN}` condition in WITH "
+                f"CHECK, or allowlist {pid!r} in [lint.rules.SEC050] if "
+                "cross-bucket writes are intended."
+            ),
+            location=pid,
+        )
 
     def _violation(
         self, table: Table, policy: Policy, pid: str

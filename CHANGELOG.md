@@ -10,6 +10,13 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **SEC050 finds a Storage policy that names the bucket in `USING` but not in
+  `WITH CHECK`.** The explicit `WITH CHECK` replaces `USING` for the new row, so
+  under a `FOR ALL` policy a caller could `INSERT` an object into any bucket, and
+  an `UPDATE` could move one to any other bucket a read policy covers. SEC050
+  reports it only where Postgres lets the write through.
+
 ## [0.60.1] - 2026-12-25
 
 ### Fixed
