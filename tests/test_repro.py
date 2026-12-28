@@ -2,21 +2,25 @@
 from __future__ import annotations
 
 import ast as pyast
+from dataclasses import replace
 
 import psycopg
 import pytest
+from click.testing import CliRunner
 from pglast import parse_sql
 
+from pgrls.cli import main
 from pgrls.diff._z3_compare import cross_tenant_session_identity
-from pgrls.model import Column, Policy, Schema, Table
+from pgrls.model import Column, Policy, RoleMembership, Schema, Table
 from pgrls.repro import (
     _UUID_RE,
     _row_columns,
     _witness_literal,
+    build_anon_write_repro,
     build_repro,
     emit_repros,
 )
-from pgrls.verify import build_verification
+from pgrls.verify import AnonWritePath, PolicyProof, build_verification
 
 
 def _docker_available() -> bool:
@@ -270,6 +274,16 @@ def test_symbolic_nontext_witness_falls_back_to_placeholder() -> None:
     assert "now()" in insert  # placeholder for the symbolic timestamptz column
     assert "true" in insert  # the real bool driver is still pinned
     assert "created_at" in art.sql and "left symbolic" in art.sql
+
+
+def test_a_text_witness_postgres_cannot_store_is_replaced() -> None:
+    # Z3 answers "not empty" with a NUL character.
+    assert _witness_literal("\x00", "text") == "'pgrls'"
+    [proof] = build_verification(
+        Schema(tables=(_table(_policy("body <> ''"), columns=_COLS),)), mode="anon"
+    ).tables[0].proofs
+    art = build_repro(_table(_policy("body <> ''"), columns=_COLS), _policy("body <> ''"), proof.witness)
+    assert "\x00" not in art.sql.split("BEGIN;")[1]
 
 
 def test_valid_typed_witness_is_preserved() -> None:
@@ -1045,3 +1059,159 @@ def test_repro_jwt_less_session_leaves_the_claim_gucs_unset() -> None:
     anon_key = _policy("auth.role() = 'anon'")
     art_key = build_repro(_table(anon_key, columns=_COLS), anon_key, {}, None)
     assert "set_config('request.jwt.claim.role', 'anon', true);" in art_key.sql
+
+
+# --- anon-write ------------------------------------------------------------
+
+
+def _aw_policy(name: str, command: str, using: str | None, check: str | None = None,
+               *, roles: tuple[str, ...] = ("PUBLIC",), permissive: bool = True) -> Policy:
+    return Policy(
+        name=name, command=command, permissive=permissive, roles=roles,
+        using_sql=using, with_check_sql=check,
+        using_ast=_ast(using) if using else None,
+        with_check_ast=_ast(check) if check else None,
+    )
+
+
+def _aw_emit(*policies: Policy, memberships: tuple[RoleMembership, ...] = ()):
+    table = Table(
+        schema="public", name="docs", rls_enabled=True, force_rls=False,
+        policies=policies, column_details=(*_COLS, _col("state", "text")),
+    )
+    schema = Schema(tables=(table,), role_memberships=memberships)
+    v = build_verification(schema, mode="anon-write")
+    return emit_repros(schema, v, mode="anon-write")
+
+
+def test_anon_write_repro_per_leaking_command() -> None:
+    arts = _aw_emit(
+        _aw_policy("send", "INSERT", None, "body <> ''"),
+        _aw_policy("own", "UPDATE", "tenant_id = auth.uid()"),
+        _aw_policy("Del-1", "DELETE", "auth.uid() IS NULL OR tenant_id = auth.uid()"),
+        _aw_policy("del_1", "DELETE", "true"),
+        _aw_policy("read", "SELECT", "true"),
+    )
+    assert [a.stem for a in arts][:2] == [
+        "public_docs_send_insert", "public_docs_del_1_delete",
+    ]
+    assert arts[2].stem.startswith("public_docs_del_1_delete_")  # no clobbering
+    insert, delete, _ = arts
+    for art in arts:
+        pyast.parse(art.pytest)
+        assert "SELECT * FROM" not in art.sql
+        assert "SET LOCAL ROLE pgrls_repro_runner;" in art.sql
+        assert "read" not in art.sql.split("BEGIN;")[1]
+    assert "GRANT INSERT ON repro_docs TO pgrls_repro_runner;" in insert.sql
+    assert "GRANT DELETE ON repro_docs TO pgrls_repro_runner;" in delete.sql
+    assert "DELETE FROM repro_docs;" in delete.sql
+    assert "any row can be anonymously deleted" in delete.sql
+    assert "def test_public_docs_send_insert_anon_write_leak()" in insert.pytest
+
+
+def test_anon_write_repro_of_an_update_two_policies_let_through() -> None:
+    [art] = _aw_emit(
+        _aw_policy("a", "UPDATE", "state = 'draft'", "false"),
+        _aw_policy("b", "UPDATE", "false", "state = 'sent'", roles=("anon",)),
+        _aw_policy("r", "ALL", "is_public", roles=("PUBLIC",), permissive=False),
+    )
+    assert "-- Policy: a, b, r\n" in art.sql
+    assert "AS RESTRICTIVE\n    FOR ALL TO PUBLIC" in art.sql
+    assert "GRANT anon TO pgrls_repro_runner;" in art.sql
+    assert "UPDATE repro_docs SET is_public = true, state = 'sent';" in art.sql
+
+
+def test_anon_write_repro_caveats() -> None:
+    [conditional] = _aw_emit(_aw_policy("p", "DELETE", "state IS NULL"))
+    assert "CONDITIONAL" in conditional.sql and "CONDITIONAL" in conditional.pytest
+    [uncounted] = _aw_emit(
+        _aw_policy("p", "DELETE", "true", roles=("grp",)),
+        _aw_policy("r", "DELETE", "false", roles=("anon",), permissive=False),
+        memberships=(RoleMembership(member="anon", role="grp"),),
+    )
+    assert "the proof does not count r" in uncounted.sql
+    assert "GRANT anon TO" in uncounted.sql and "GRANT grp TO" in uncounted.sql
+
+
+def test_anon_write_repro_needs_a_leak_and_columns() -> None:
+    table = _table(_policy("true"), columns=_COLS)
+    with pytest.raises(ValueError, match="leaking anon-write proof"):
+        build_anon_write_repro(table, PolicyProof("p", "isolated", None, None, "DELETE"))
+    path = AnonWritePath("anon", {}, False, ("p", {}), None)
+    proof = PolicyProof("p", "leak", {}, None, "DELETE", path)
+    with pytest.raises(ValueError, match="column_details"):
+        build_anon_write_repro(replace(table, column_details=()), proof)
+
+
+_AW_LIVE = {
+    "insert": ((_aw_policy("p", "INSERT", None, "body <> ''"),), "body <> ''"),
+    "delete": (
+        (_aw_policy("p", "DELETE", "auth.uid() IS NULL OR is_public"),),
+        "auth.uid() IS NULL OR is_public",
+    ),
+    "all": ((_aw_policy("p", "ALL", "is_public"),), "is_public"),
+    "anon key": (
+        (_aw_policy("p", "ALL", "auth.role() = 'anon'", roles=("anon",)),),
+        "auth.role() = 'anon'",
+    ),
+    "two policies": (
+        (
+            _aw_policy("a", "UPDATE", "state = 'draft'", "false"),
+            _aw_policy("b", "UPDATE", "false", "state = 'sent'", roles=("anon",)),
+        ),
+        "state = 'sent'",
+    ),
+    "floor": (
+        (
+            _aw_policy("p", "ALL", "true"),
+            _aw_policy("r", "ALL", "body = 'x'", permissive=False),
+        ),
+        "true",
+    ),
+}
+
+
+@requires_docker
+@pytest.mark.parametrize("case", _AW_LIVE)
+def test_anon_write_repro_passes_until_the_policy_is_fixed(
+    pg_url: str, pg_conn: psycopg.Connection, monkeypatch, case: str
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    policies, leaky = _AW_LIVE[case]
+    arts = _aw_emit(*policies)
+    assert len(arts) == (3 if policies[0].command == "ALL" else 1)
+
+    def run(source: str) -> None:
+        namespace: dict = {}
+        exec(compile(source, "repro", "exec"), namespace)  # noqa: S102
+        next(v for k, v in namespace.items() if k.startswith("test_"))()
+
+    for art in arts:
+        run(art.pytest)
+        pg_conn.execute(art.sql)  # the script runs too
+        # `repr` escapes the quotes of a policy inside the generated list.
+        assert f"({leaky})" in art.pytest
+        fixed = art.pytest.replace(f"({leaky})", "(tenant_id = auth.uid())")
+        with pytest.raises(AssertionError, match="did NOT reproduce"):
+            run(fixed)
+
+
+@requires_docker
+def test_anon_write_emit_repro_cli(
+    pg_url: str, pg_conn: psycopg.Connection, tmp_path
+) -> None:
+    pg_conn.execute(
+        "CREATE TABLE public.form (id int); "
+        "ALTER TABLE public.form ENABLE ROW LEVEL SECURITY; "
+        "CREATE POLICY send ON public.form FOR INSERT WITH CHECK (true)"
+    )
+    out = tmp_path / "repro"
+    result = CliRunner().invoke(
+        main,
+        ["verify", "--mode", "anon-write", "--database-url", pg_url,
+         "--emit-repro", str(out)],
+    )
+    assert result.exit_code == 1, result.output
+    assert sorted(p.name for p in out.iterdir()) == [
+        "public_form_send_insert.sql", "test_public_form_send_insert.py",
+    ]

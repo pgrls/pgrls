@@ -9,7 +9,8 @@ against the Z3 verdict. The whole dance happens inside a transaction that is
 **always rolled back** — no committed row is added, changed, or removed, and the
 probe role it creates does not survive the rollback.
 
-Three things can come out of the comparison (per table × `--mode`):
+Three things can come out of the comparison (per table × `--mode`, and per
+command under ``anon-write``):
 
 * **agree** — static and live concur (PROVEN ⇒ no rows / write rejected; LEAK ⇒
   rows visible / write admitted). The proof is backed by reality.
@@ -70,6 +71,7 @@ from pgrls.verify import (
     build_verification,
     checked_ast,
     _anon_set_gucs,
+    _floor_applies,
 )
 from pgrls._render_common import pluralize, render_text_table
 from pgrls.formatters._common import safe_location
@@ -130,6 +132,7 @@ class ProbeResult:
     agreement: Agreement
     detail: str
     seeded: dict[str, object] | None
+    command: str | None = None  # anon-write only: INSERT / UPDATE / DELETE
 
 
 @dataclass(frozen=True)
@@ -156,7 +159,13 @@ class Probe:
         }
         for r in self.results:
             counts[r.agreement] += 1
-        return {"tables": len(self.results), **counts}
+        # `anon-write` has one result per command, so count tables, not results.
+        tables = (
+            len({r.qualified_name for r in self.results})
+            if self.mode == "anon-write"
+            else len(self.results)
+        )
+        return {"tables": tables, **counts}
 
 
 # --- helpers ---------------------------------------------------------------
@@ -326,27 +335,32 @@ def _classify(
     write_admitted), so they collapse to one truth value here.
     """
     positive = observed in ("rows_visible", "write_admitted")
+    exposed, hid, not_exposed = (
+        ("let the write through", "refused the write", "write was refused")
+        if mode == "anon-write"
+        else ("exposed the row", "hid the row", "row was not exposed")
+    )
     if static == "isolated":
         if positive:
             return (
                 "mismatch",
-                "static PROVEN but the live policy exposed the row — "
+                f"static PROVEN but the live policy {exposed} — "
                 "proof contradicts reality (or the schema drifted)",
             )
-        return ("agree", "PROVEN and the live policy hid the row")
+        return ("agree", f"PROVEN and the live policy {hid}")
     if static == "leak":
         if positive:
             return ("leak_confirmed", "static LEAK reproduced live")
         return (
             "mismatch",
-            "static LEAK but the probe row was not exposed — the leak is "
+            f"static LEAK but the probe {not_exposed} — the leak is "
             "conditional (see --emit-repro) or the policy changed",
         )
     # unverified — the verifier made no claim
     if positive:
         return (
             "leak_confirmed",
-            "static UNVERIFIED but the live policy exposed the row — "
+            f"static UNVERIFIED but the live policy {exposed} — "
             "a reproduced leak the static proof could not claim",
         )
     return (
@@ -1124,6 +1138,361 @@ def _run_escalation_probe(
         conn.rollback()
 
 
+@dataclass
+class _WriteCheck:
+    """One command on one table, and what the probe has learned so far."""
+
+    table: Table
+    command: str
+    static: Verdict
+    proof: PolicyProof
+    row: list[tuple[str, str]]  # inserted: by the caller, or to be changed
+    sets: list[tuple[str, str]]  # UPDATE only
+    seeded: dict[str, object]
+    # Why a refused write would not contradict a static LEAK.
+    doubts: list[str]
+    errors: list[str]  # sessions whose outcome is unknown
+    policy_sql: str  # lowercased, to look settings up in
+    admitted_as: str | None = None
+
+
+def _writable_columns(
+    cur: psycopg.Cursor[Any], table: Table
+) -> tuple[set[str], set[str]]:
+    """The columns an INSERT can name (with OVERRIDING SYSTEM VALUE), and those
+    an UPDATE can set to a value."""
+    qtbl = f"{quote_ident(table.schema)}.{quote_ident(table.name)}"
+    cur.execute(
+        "SELECT attname, attidentity = 'a' FROM pg_attribute WHERE attrelid = "
+        "%s::regclass AND attnum > 0 AND NOT attisdropped AND attgenerated = ''",
+        (qtbl,),
+    )
+    columns = cur.fetchall()
+    return {n for n, _ in columns}, {n for n, identity in columns if not identity}
+
+
+def _write_check(
+    cur: psycopg.Cursor[Any],
+    table: Table,
+    command: str,
+    proofs: list[PolicyProof],
+) -> _WriteCheck:
+    """What to try for `command`: the rows the proof says get through, or
+    placeholder rows when it names none."""
+    static = max(
+        (p.verdict for p in proofs), key=("isolated", "unverified", "leak").index
+    )
+    proof = next(p for p in proofs if p.verdict == static)
+    existing: dict[str, object] | None = {}
+    new: dict[str, object] | None = {}
+    if proof.path is not None:
+        existing = proof.path.existing[1] if proof.path.existing else {}
+        new = proof.path.new[1] if proof.path.new else {}
+    doubts: list[str] = []
+    if existing is None or new is None:
+        doubts.append("the leak is conditional — no single row characterizes it")
+    first = (new if command == "INSERT" else existing) or {}
+    insertable, updatable = _writable_columns(cur, table)
+    chosen, unpinned, _ = _row_columns(table, first)
+    row = [(n, v) for n, v in chosen if n in insertable]
+    unpinned += [n for n, _ in chosen if n in first and n not in insertable]
+    sets: list[tuple[str, str]] = []
+    if command == "UPDATE":
+        wanted = new or {}
+        chosen, more, _ = _row_columns(table, wanted)
+        sets = [(n, v) for n, v in chosen if n in wanted and n in updatable]
+        unpinned += more
+        unpinned += [n for n, _ in chosen if n in wanted and n not in updatable]
+        if not sets:
+            # Any row will do, so write a value the row already has.
+            sets = [(n, v) for n, v in row if n in updatable][:1] or [
+                (c.name, "NULL") for c in table.column_details if c.name in updatable
+            ][:1]
+    if unpinned:
+        doubts.append(
+            f"no value for {', '.join(sorted(set(unpinned)))} that the leak needs "
+            "could be written"
+        )
+    if proof.path is not None and any(
+        v is None or is_maybe_set(v) for v in proof.path.gucs.values()
+    ):
+        doubts.append("the value of a setting the session inherits is not known")
+    if proof.path is not None:
+        used = {side[0] for side in (proof.path.existing, proof.path.new) if side}
+        left_out = sorted(
+            f.name
+            for f in table.policies
+            if not f.permissive
+            and f.command in ("ALL", command)
+            and not all(
+                _floor_applies(p, f, "anon") for p in table.policies if p.name in used
+            )
+        )
+        if left_out:
+            doubts.append(
+                f"the proof does not count the restrictive {', '.join(left_out)}, "
+                "whose roles differ from the leaking policy's"
+            )
+    if any(t.enabled for t in table.triggers):
+        doubts.append("a trigger may have changed or dropped the probe's row")
+    return _WriteCheck(
+        table, command, static, proof, row, sets,
+        {**first, **((new or {}) if command == "UPDATE" else {})}, doubts, [],
+        " ".join(
+            f"{p.using_sql or ''} {p.with_check_sql or ''}" for p in table.policies
+        ).lower(),
+    )
+
+
+def _try_write(
+    cur: psycopg.Cursor[Any], check: _WriteCheck, role: str
+) -> bool:
+    """Whether RLS lets `role` run the command, in the session as it is now.
+    Everything it does is rolled back.
+
+    An UPDATE or DELETE targets the one row seeded here, through a cursor:
+    that reads no column, so like a bare `DELETE FROM t` it needs no SELECT
+    policy, and unlike one it neither locks real rows nor fires their
+    triggers. Raises `_ProbeAbstain` when the outcome says nothing about RLS."""
+    qtbl = f"{quote_ident(check.table.schema)}.{quote_ident(check.table.name)}"
+    cols = ", ".join(quote_ident(n) for n, _ in check.row)
+    insert = f"INSERT INTO {qtbl} " + (
+        f"({cols}) OVERRIDING SYSTEM VALUE VALUES "
+        f"({', '.join(v for _, v in check.row)})"
+        if check.row
+        else "DEFAULT VALUES"
+    )
+    cur.execute("SAVEPOINT pgrls_write")
+    try:
+        if check.command == "INSERT":
+            statement = insert
+        else:
+            try:
+                cur.execute(f"{insert} RETURNING tableoid::oid, ctid::text")
+                where = cur.fetchone()
+                if where is not None:
+                    cur.execute(
+                        "DECLARE pgrls_row CURSOR FOR SELECT 1 FROM "
+                        f"{qtbl} WHERE tableoid = {int(where[0])} "
+                        f"AND ctid = {_sql_str(where[1])} FOR UPDATE"
+                    )
+                    cur.execute("FETCH pgrls_row")
+                    where = cur.fetchone()
+            except psycopg.Error as exc:
+                raise _ProbeAbstain(
+                    f"cannot seed a row to change: {_short(exc)}"
+                ) from exc
+            if where is None:
+                raise _ProbeAbstain("cannot seed a row to change: it did not stay")
+            verb = f"DELETE FROM {qtbl}"
+            if check.command == "UPDATE":
+                assigned = ", ".join(f"{quote_ident(n)} = {v}" for n, v in check.sets)
+                verb = f"UPDATE {qtbl} SET {assigned}"
+            statement = f"{verb} WHERE CURRENT OF pgrls_row"
+        try:
+            cur.execute(f"SET LOCAL ROLE {quote_ident(role)}")
+        except psycopg.Error as exc:
+            raise _ProbeAbstain(f"cannot act as {role}: {_short(exc)}") from exc
+        if not _rls_active_for_probe_role(cur, check.table):
+            raise _ProbeAbstain(f"RLS is not enforced for {role} on this table")
+        try:
+            cur.execute(statement)
+        except psycopg.errors.InsufficientPrivilege as exc:
+            # The same SQLSTATE as a missing privilege, or as an RLS refusal
+            # inside a trigger (which has a context).
+            if exc.diag.source_function == "ExecWithCheckOptions" and not (
+                exc.diag.context
+            ):
+                return False
+            raise _ProbeAbstain(f"the {check.command} failed: {_short(exc)}") from exc
+        except psycopg.Error as exc:
+            raise _ProbeAbstain(f"the {check.command} failed: {_short(exc)}") from exc
+        if cur.rowcount == 0 and check.command == "INSERT":
+            raise _ProbeAbstain("a trigger or rule dropped the INSERT")
+        return cur.rowcount > 0
+    finally:
+        # Drops the cursor and the role too.
+        cur.execute("ROLLBACK TO SAVEPOINT pgrls_write")
+
+
+def _anon_actors(
+    cur: psycopg.Cursor[Any],
+    tables: list[Table],
+    probe_role: str,
+    anon_roles: set[str] | None,
+) -> list[str]:
+    """The roles to write as: each anonymous role the database has, then the
+    probe role, which holds only PUBLIC's rights. Policies are judged alone,
+    as in the proof, so each gets the table privileges (rolled back)."""
+    roles = anon_roles or {"anon", "PUBLIC"}
+    cur.execute(
+        "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s) ORDER BY 1",
+        (sorted(roles - _NON_GRANTABLE_ROLES),),
+    )
+    actors = [str(name) for (name,) in cur.fetchall()]
+    for role in actors:
+        for name in sorted({t.schema for t in tables}):
+            cur.execute(
+                f"GRANT USAGE ON SCHEMA {quote_ident(name)} TO {quote_ident(role)}"
+            )
+        for t in tables:
+            cur.execute(
+                f"GRANT INSERT, UPDATE, DELETE ON {quote_ident(t.schema)}."
+                f"{quote_ident(t.name)} TO {quote_ident(role)}"
+            )
+    return actors + ([probe_role] if "PUBLIC" in roles else [])
+
+
+def _run_anon_write_probe(
+    conn: psycopg.Connection[Any],
+    schema: Schema,
+    verification: Verification,
+    *,
+    probe_role: str,
+    anon_roles: set[str] | None,
+) -> Probe:
+    """Try each command the proof covers as every anonymous session, and stop
+    at the first one RLS lets through.
+
+    A custom setting cannot be made unset again on a connection, so the outer
+    loop is over sessions, from the one with the fewest settings to the ones
+    with the anon key's claims. Where a session needs a setting unset again it
+    is left empty, and a table whose policies name that setting is not tried."""
+    tables = {t.qualified_name: t for t in schema.tables}
+    try:
+        gate_error = _setup_probe_role(
+            conn, schema, verification, probe_role, mode="anon-write"
+        )
+        if gate_error is not None:
+            return _abstain_all(verification, "anon-write", gate_error)
+        checks: list[_WriteCheck] = []
+        with conn.cursor() as cur:
+            for tv in verification.tables:
+                for command in ("INSERT", "UPDATE", "DELETE"):
+                    proofs = [p for p in tv.proofs if p.command == command]
+                    if proofs:
+                        checks.append(
+                            _write_check(
+                                cur, tables[tv.qualified_name], command, proofs
+                            )
+                        )
+            actors = _anon_actors(
+                cur, [tables[t.qualified_name] for t in verification.tables],
+                probe_role, anon_roles,
+            )
+            _try_anon_sessions(
+                cur, checks, actors, probe_role, _anon_set_gucs(schema, anon_roles)
+            )
+        by_key = {(c.table.qualified_name, c.command): c for c in checks}
+        results: list[ProbeResult] = []
+        for tv in verification.tables:
+            commands = [
+                by_key[key]
+                for command in ("INSERT", "UPDATE", "DELETE")
+                if (key := (tv.qualified_name, command)) in by_key
+            ]
+            results += [_write_result(c) for c in commands]
+            if commands:
+                continue
+            exempt = bool(tv.proofs)  # a `role:<name>` proof, for every command
+            state: Literal["abstained", "skipped"] = (
+                "abstained" if exempt else "skipped"
+            )
+            results.append(
+                ProbeResult(
+                    tv.qualified_name,
+                    tv.proofs[0].policy if exempt else None,
+                    "anon-write", tv.verdict, state, state,
+                    "the anonymous session is exempt from this table's RLS — no "
+                    "policy to probe; see verify --mode escalation"
+                    if exempt
+                    else "no permissive policy for this mode — RLS default-denies",
+                    None,
+                )
+            )
+        return Probe(tuple(results), "anon-write")
+    finally:
+        # Non-destructiveness invariant, as in `run_probe`.
+        conn.rollback()
+
+
+def _try_anon_sessions(
+    cur: psycopg.Cursor[Any],
+    checks: list[_WriteCheck],
+    actors: list[str],
+    probe_role: str,
+    guc_states: tuple[dict[str, str | None], ...],
+) -> None:
+    inherited: dict[str, str] = {}
+    for name in sorted({n for state in guc_states for n in state}):
+        cur.execute("SELECT current_setting(%s, true)", (name,))
+        got = cur.fetchone()
+        inherited[name] = got[0] if got and got[0] is not None else ""
+    for name in _ANON_BASELINE_GUCS:
+        # Only where set: '' is a value, not NULL.
+        cur.execute(
+            "SELECT set_config(%s, '', true) WHERE current_setting(%s, true) "
+            "IS NOT NULL",
+            (name, name),
+        )
+    states = sorted(guc_states or ({},), key=lambda st: (len(st), sorted(st)))
+    written: set[str] = set()
+    for anon_key in (False, True):
+        for state in states:
+            values = {
+                name: inherited[name] if v is None or is_maybe_set(v) else v
+                for name, v in state.items()
+            }
+            if anon_key:
+                values.update(_ANON_KEY_SESSION_GUCS)
+            stale = written - set(values)
+            values.update(dict.fromkeys(stale, ""))
+            for name, value in values.items():
+                cur.execute("SELECT set_config(%s, %s, true)", (name, value))
+            written |= set(values)
+            for check in checks:
+                if check.admitted_as is not None:
+                    continue
+                if named := sorted(n for n in stale if n in check.policy_sql):
+                    check.errors.append(
+                        "one anonymous session could not be rebuilt: "
+                        f"{', '.join(named)} cannot be unset again"
+                    )
+                    continue
+                for role in actors:
+                    try:
+                        admitted = _try_write(cur, check, role)
+                    except _ProbeAbstain as exc:
+                        check.errors.append(exc.reason)
+                        continue
+                    if admitted:
+                        who = "PUBLIC" if role == probe_role else role
+                        check.admitted_as = who + (
+                            " with the anon key" if anon_key else ""
+                        )
+                        break
+
+
+def _write_result(check: _WriteCheck) -> ProbeResult:
+    observed: Observed = "write_admitted" if check.admitted_as else "write_rejected"
+    seeded: dict[str, object] | None = check.seeded
+    agreement: Agreement
+    if observed == "write_rejected" and (
+        check.errors or (check.static == "leak" and check.doubts)
+    ):
+        observed = agreement = "abstained"
+        detail = (check.errors or check.doubts)[0]
+        seeded = None
+    else:
+        agreement, detail = _classify(check.static, observed, "anon-write")
+        if check.admitted_as:
+            detail = f"{detail} (as {check.admitted_as})"
+    return ProbeResult(
+        check.table.qualified_name, check.proof.policy, "anon-write", check.static,
+        observed, agreement, detail, seeded, check.command,
+    )
+
+
 def run_probe(
     conn: psycopg.Connection[Any],
     schema: Schema,
@@ -1150,11 +1519,17 @@ def run_probe(
 
     ``escalation`` is a different live shape — it reaches the bypass through the
     *real* member/owner roles via a ``SET ROLE`` chain rather than a synthetic
-    probe role — so it is dispatched to `_run_escalation_probe`.
+    probe role — so it is dispatched to `_run_escalation_probe`. ``anon-write``
+    has a verdict per command, so it has its own loop too
+    (`_run_anon_write_probe`).
     """
     if mode == "escalation":
         return _run_escalation_probe(
             conn, schema, verification, auth_functions=auth_functions
+        )
+    if mode == "anon-write":
+        return _run_anon_write_probe(
+            conn, schema, verification, probe_role=probe_role, anon_roles=anon_roles
         )
     tables = {t.qualified_name: t for t in schema.tables}
     try:
@@ -1320,6 +1695,10 @@ def _setup_probe_role(
         if mode == "anon":
             allowed = anon_roles if anon_roles is not None else {"anon", "PUBLIC"}
             policy_roles &= {r for r in allowed if r not in _NON_GRANTABLE_ROLES}
+        elif mode == "anon-write":
+            # It acts as the anonymous roles themselves, and as the probe role
+            # only for a session with no rights but PUBLIC's.
+            policy_roles = set()
         for role in sorted(policy_roles):
             rsp = f"probe_role_{secrets.token_hex(4)}"
             cur.execute(f"SAVEPOINT {rsp}")
@@ -1352,10 +1731,15 @@ _RESULT_LABEL = {
 }
 
 
+def _subject(r: ProbeResult) -> str:
+    return f"{r.qualified_name} ({r.command})" if r.command else r.qualified_name
+
+
 def _summary_line(p: Probe) -> str:
     s = p.summary
+    per = ", per command" if p.mode == "anon-write" else ""
     return (
-        f"{s['tables']} {pluralize(s['tables'], 'table')} probed: "
+        f"{s['tables']} {pluralize(s['tables'], 'table')} probed{per}: "
         f"{s['agree']} agree, {s['mismatch']} mismatch, "
         f"{s['leak_confirmed']} leak confirmed, {s['skipped']} skipped, "
         f"{s['abstained']} abstained."
@@ -1368,7 +1752,7 @@ def render_text(p: Probe) -> str:
     headers = ("TABLE", "MODE", "STATIC", "OBSERVED", "RESULT")
     rows = [
         (
-            safe_location(r.qualified_name),
+            safe_location(_subject(r)),
             r.mode,
             _STATIC_LABEL[r.static_verdict],
             _OBSERVED_LABEL[r.observed],
@@ -1398,6 +1782,7 @@ def render_json(p: Probe) -> str:
                 "agreement": r.agreement,
                 "seeded": r.seeded,
                 "detail": r.detail,
+                **({"command": r.command} if p.mode == "anon-write" else {}),
             }
             for r in p.results
         ],
@@ -1412,12 +1797,14 @@ _PROBE_SARIF_RULE_ID: dict[Mode, str] = {
     "anon": "pgrls-probe-anon",
     "cross-tenant": "pgrls-probe-cross-tenant",
     "write": "pgrls-probe-write",
+    "anon-write": "pgrls-probe-anon-write",
     "escalation": "pgrls-probe-escalation",
 }
 _PROBE_SARIF_RULE_TITLE: dict[Mode, str] = {
     "anon": "Live probe: anonymous read isolation",
     "cross-tenant": "Live probe: cross-tenant read isolation",
     "write": "Live probe: cross-tenant write isolation",
+    "anon-write": "Live probe: anonymous write isolation",
     "escalation": "Live probe: reachable owner-bypass escalation",
 }
 
@@ -1463,7 +1850,7 @@ def render_sarif(p: Probe, *, strict: bool = False) -> str:
                     severity="error",
                     title=title,
                     message=(
-                        f"{r.qualified_name}: {_RESULT_LABEL[r.agreement]} "
+                        f"{_subject(r)}: {_RESULT_LABEL[r.agreement]} "
                         f"— {r.detail}"
                     ),
                     # leak_confirmed pins the leaking policy (schema.table.policy,
@@ -1489,7 +1876,7 @@ def render_sarif(p: Probe, *, strict: bool = False) -> str:
                     severity="error",
                     title=title,
                     message=(
-                        f"{r.qualified_name}: static verdict LEAK "
+                        f"{_subject(r)}: static verdict LEAK "
                         f"(live probe: {r.agreement}) — {r.detail}"
                     ),
                     location=(
@@ -1512,7 +1899,7 @@ def render_sarif(p: Probe, *, strict: bool = False) -> str:
                     rule_id=rule_id,
                     severity="info",  # → SARIF `note`
                     title=title,
-                    message=f"{r.qualified_name}: {r.agreement} — {r.detail}",
+                    message=f"{_subject(r)}: {r.agreement} — {r.detail}",
                     location=r.qualified_name,
                 )
             )

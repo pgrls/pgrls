@@ -23,8 +23,9 @@ so.
 runs as a session **authenticated as tenant A** (the JWT-claim GUC the policy's
 auth function reads, or a direct ``current_setting('<guc>')``, is set to A) and
 the inserted row belongs to a **different tenant B** — which the leaking policy
-nonetheless returns. Either mode runs as a NOSUPERUSER/NOBYPASSRLS runner, so a
-*fixed* policy returns zero rows (the reproduction is sound, not an RLS bypass).
+nonetheless returns. ``--mode anon-write`` runs the INSERT, UPDATE or DELETE an
+anonymous session gets through. Every mode runs as a NOSUPERUSER/NOBYPASSRLS runner, so a
+*fixed* policy lets nothing through (the reproduction is sound, not an RLS bypass).
 """
 from __future__ import annotations
 
@@ -41,7 +42,13 @@ from pgrls.ast_utils import func_name_parts
 from pgrls.diff._z3_compare import cross_tenant_session_identity
 from pgrls.fixers._idents import quote_ident
 from pgrls.model import Column, Policy, Schema, Table, is_maybe_set, maybe_set_value
-from pgrls.verify import DEFAULT_AUTH_FUNCTIONS, Verification
+from pgrls.verify import (
+    DEFAULT_AUTH_FUNCTIONS,
+    PolicyProof,
+    Verification,
+    _anon_reachable_roles,
+    _floor_applies,
+)
 
 # auth.* stubs so a Supabase-style policy is creatable in a throwaway database;
 # under an anonymous session (no JWT GUC set) each returns NULL — exactly the
@@ -168,6 +175,10 @@ def _witness_literal(value: object, data_type: str) -> str | None:
         return None
     t = _base_type(data_type)
     if t in _TEXT_TYPES:
+        if "\x00" in s:
+            # Z3's pick for "not empty" (`body <> ''`). Postgres text cannot
+            # hold it, so no policy names it either: any other text will do.
+            return _sql_str(s.replace("\x00", "pgrls"))
         return None if _Z3_PLACEHOLDER.match(s) else lit
     if not _is_valid_literal(s, t):
         return None
@@ -376,6 +387,37 @@ def _custom_auth_functions(auth_functions: set[str]) -> list[str]:
     )
 
 
+def _auth_stub_statements(
+    table: Table, clauses: object, auth_functions: set[str]
+) -> list[str]:
+    """The auth schema, and a stub per custom helper `clauses` call."""
+    setup = [_AUTH_STUB, "GRANT USAGE ON SCHEMA auth TO PUBLIC;"]
+    col_types = {c.name: _base_type(c.data_type) for c in table.column_details}
+    inferred_types = _infer_custom_auth_types(clauses, col_types)
+    arities = _referenced_function_arities(clauses)
+    for fn in _custom_auth_functions(auth_functions):
+        for n_args in sorted(arities.get(fn, {0})):
+            stub = _custom_auth_stub(fn, inferred_types.get(fn, "text"), n_args)
+            if stub:
+                setup.append(stub)
+    return setup
+
+
+def _create_role_statement(role: str) -> str:
+    return (
+        f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
+        f"{_sql_str(role)}) THEN CREATE ROLE {quote_ident(role)} NOLOGIN "
+        f"NOSUPERUSER NOBYPASSRLS; END IF; END $$;"
+    )
+
+
+def _create_table_statement(table: Table, qtbl: str) -> str:
+    col_defs = ",\n    ".join(
+        f"{quote_ident(c.name)} {c.data_type}" for c in table.column_details
+    )
+    return f"CREATE TABLE {qtbl} (\n    {col_defs}\n);"
+
+
 def _common_setup(
     table: Table,
     policy: Policy,
@@ -400,15 +442,7 @@ def _common_setup(
     roles = _policy_roles(policy)
     non_public = [r for r in roles if not _is_public(r)]
 
-    setup: list[str] = [_AUTH_STUB, "GRANT USAGE ON SCHEMA auth TO PUBLIC;"]
-    col_types = {c.name: _base_type(c.data_type) for c in table.column_details}
-    inferred_types = _infer_custom_auth_types(policy.using_ast, col_types)
-    arities = _referenced_function_arities(policy.using_ast)
-    for fn in _custom_auth_functions(auth_functions):
-        for n_args in sorted(arities.get(fn, {0})):
-            stub = _custom_auth_stub(fn, inferred_types.get(fn, "text"), n_args)
-            if stub:
-                setup.append(stub)
+    setup = _auth_stub_statements(table, policy.using_ast, auth_functions)
 
     # Roles are created NOSUPERUSER / NOBYPASSRLS so that, once we SET ROLE into
     # one, FORCE ROW LEVEL SECURITY actually applies — a superuser or BYPASSRLS
@@ -417,11 +451,7 @@ def _common_setup(
     runner = non_public[0] if non_public else _RUNNER_ROLE
     roles_to_create = list(non_public) + ([] if non_public else [_RUNNER_ROLE])
     for role in roles_to_create:
-        setup.append(
-            f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-            f"{_sql_str(role)}) THEN CREATE ROLE {quote_ident(role)} NOLOGIN "
-            f"NOSUPERUSER NOBYPASSRLS; END IF; END $$;"
-        )
+        setup.append(_create_role_statement(role))
     # Force the runner non-privileged even if it pre-existed. The IF NOT EXISTS
     # above leaves an already-present role untouched, so a real target role
     # carrying SUPERUSER/BYPASSRLS (e.g. a live `authenticated`) would bypass RLS
@@ -430,10 +460,7 @@ def _common_setup(
     # the rest of the setup, so it never persists to the (throwaway) database.
     setup.append(f"ALTER ROLE {quote_ident(runner)} NOSUPERUSER NOBYPASSRLS;")
 
-    col_defs = ",\n    ".join(
-        f"{quote_ident(c.name)} {c.data_type}" for c in table.column_details
-    )
-    setup.append(f"CREATE TABLE {qtbl} (\n    {col_defs}\n);")
+    setup.append(_create_table_statement(table, qtbl))
 
     # The runner must hold SELECT; for a PUBLIC policy the PUBLIC grant covers
     # it, otherwise grant the named target role.
@@ -523,34 +550,12 @@ def _leaking_anon_session(
 _UNCAPTURED_GUC = "REPLACE_ME"
 
 
-def _build_statements(
-    table: Table,
-    policy: Policy,
-    witness: dict[str, object],
-    repro_table: str,
-    auth_functions: set[str],
-    guc_states: tuple[dict[str, str | None], ...] = ({},),
-) -> tuple[list[str], str, list[str], list[str]]:
-    """Return (setup_statements, leak_query, unpinned_columns, null_columns) for
-    the anonymous-read reproduction. The pytest runs setup then the query in one
-    rolled-back transaction; the .sql wraps them in BEGIN/ROLLBACK.
-    `unpinned_columns` are witness columns the proof left symbolic; `null_columns`
-    are NOT NULL columns of an unrecognized type given a NULL placeholder (the
-    caller flags both)."""
-    qtbl = quote_ident(repro_table)
-    setup, runner = _common_setup(table, policy, repro_table, auth_functions)
-    row, unpinned, null_fallback = _row_columns(table, witness)
-    _insert_row(setup, qtbl, row)
-
-    # Become the anonymous session that exhibits the leak. The prover models
-    # two: the JWT-less connection (every auth function NULL) and the Supabase
-    # anon-key caller (`request.jwt.claims = {"role":"anon"}`, so `auth.role()`
-    # is 'anon'). A leak only the anon-key session shows — `USING (auth.role()
-    # = 'anon')` — would read ZERO rows under the JWT-less script, and the
-    # emitted pytest would fail while the leak exists. So re-ask the prover
-    # which session leaks and set that session's claims; then switch into the
-    # non-superuser runner so FORCE RLS + the policy decide visibility.
-    anon_key, gucs = _leaking_anon_session(policy, auth_functions, guc_states)
+def _anon_session_statements(
+    anon_key: bool, gucs: dict[str, str | None]
+) -> list[str]:
+    """Become an anonymous session: the settings it inherits, then the claims
+    of the anon key if it has one."""
+    setup: list[str] = []
     if gucs:
         setup.append(
             "-- A real anonymous session INHERITS these settings (ALTER ROLE /"
@@ -615,6 +620,38 @@ def _build_statements(
         # returned 0 rows against a live 2-row anonymous read, so the
         # generated pytest failed against a real leak.
         setup.append("-- JWT-less session: the claim GUCs stay UNSET (NULL).")
+    return setup
+
+
+def _build_statements(
+    table: Table,
+    policy: Policy,
+    witness: dict[str, object],
+    repro_table: str,
+    auth_functions: set[str],
+    guc_states: tuple[dict[str, str | None], ...] = ({},),
+) -> tuple[list[str], str, list[str], list[str]]:
+    """Return (setup_statements, leak_query, unpinned_columns, null_columns) for
+    the anonymous-read reproduction. The pytest runs setup then the query in one
+    rolled-back transaction; the .sql wraps them in BEGIN/ROLLBACK.
+    `unpinned_columns` are witness columns the proof left symbolic; `null_columns`
+    are NOT NULL columns of an unrecognized type given a NULL placeholder (the
+    caller flags both)."""
+    qtbl = quote_ident(repro_table)
+    setup, runner = _common_setup(table, policy, repro_table, auth_functions)
+    row, unpinned, null_fallback = _row_columns(table, witness)
+    _insert_row(setup, qtbl, row)
+
+    # Become the anonymous session that exhibits the leak. The prover models
+    # two: the JWT-less connection (every auth function NULL) and the Supabase
+    # anon-key caller (`request.jwt.claims = {"role":"anon"}`, so `auth.role()`
+    # is 'anon'). A leak only the anon-key session shows — `USING (auth.role()
+    # = 'anon')` — would read ZERO rows under the JWT-less script, and the
+    # emitted pytest would fail while the leak exists. So re-ask the prover
+    # which session leaks and set that session's claims; then switch into the
+    # non-superuser runner so FORCE RLS + the policy decide visibility.
+    anon_key, gucs = _leaking_anon_session(policy, auth_functions, guc_states)
+    setup += _anon_session_statements(anon_key, gucs)
     setup.append(f"SET LOCAL ROLE {quote_ident(runner)};")
 
     leak_query = f"SELECT * FROM {qtbl};"
@@ -938,6 +975,57 @@ def _doc_safe(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _pytest_source(
+    *,
+    what: str,
+    table: Table,
+    policy_line: str,
+    leak: str,
+    filename: str,
+    assert_doc: str,
+    setup: list[str],
+    query: str,
+    test_name: str,
+    leak_body: str,
+) -> str:
+    """The generated test: run the setup, then the query, then roll back."""
+    setup_repr = "[\n" + "".join(f"    {_py_str(s)},\n" for s in setup) + "]"
+    return f'''"""Reproduction of {what} proven by `pgrls verify`.
+
+Table:  {_doc_safe(table.qualified_name)}
+{policy_line}
+Leak:   {_doc_safe(leak)}
+
+Run against a throwaway Postgres:
+    DATABASE_URL=postgresql://... pytest {filename}
+
+{assert_doc}
+"""
+import os
+
+import psycopg
+import pytest
+
+_SETUP = {setup_repr}
+
+_LEAK_QUERY = {_py_str(query)}
+
+
+@pytest.mark.skipif(
+    not os.environ.get("DATABASE_URL"),
+    reason="set DATABASE_URL to a throwaway Postgres to run this reproduction",
+)
+def {test_name}() -> None:
+    with psycopg.connect(
+        os.environ["DATABASE_URL"], client_encoding="utf8"
+    ) as conn:
+        with conn.cursor() as cur:
+            for stmt in _SETUP:
+                cur.execute(stmt)
+{leak_body}
+'''
+
+
 def build_repro(
     table: Table,
     policy: Policy,
@@ -1118,9 +1206,6 @@ def build_repro(
         + f"\n\n{leak_query}  -- {leak_comment}\n\nROLLBACK;\n"
     )
 
-    setup_repr = "[\n" + "".join(
-        f"    {_py_str(s)},\n" for s in setup
-    ) + "]"
     pytest_filename = f"test_{stem}.py"
     if is_write:
         if witness is None:
@@ -1180,40 +1265,18 @@ def build_repro(
             '        "already be fixed, or the reproduction needs a hand-edit."\n'
             "    )"
         )
-    pytest = f'''"""Reproduction of {kind_article} {kind} RLS leak proven by `pgrls verify`.
-
-Table:  {_doc_safe(table.qualified_name)}
-Policy: {_doc_safe(policy.name)}  {_doc_safe(policy_clause)}
-Leak:   {_doc_safe(_witness_phrase(witness, mode))}
-
-Run against a throwaway Postgres:
-    DATABASE_URL=postgresql://... pytest {pytest_filename}
-
-{assert_doc}
-"""
-import os
-
-import psycopg
-import pytest
-
-_SETUP = {setup_repr}
-
-_LEAK_QUERY = {_py_str(leak_query)}
-
-
-@pytest.mark.skipif(
-    not os.environ.get("DATABASE_URL"),
-    reason="set DATABASE_URL to a throwaway Postgres to run this reproduction",
-)
-def test_{stem}_{test_suffix}() -> None:
-    with psycopg.connect(
-        os.environ["DATABASE_URL"], client_encoding="utf8"
-    ) as conn:
-        with conn.cursor() as cur:
-            for stmt in _SETUP:
-                cur.execute(stmt)
-{leak_body}
-'''
+    pytest = _pytest_source(
+        what=f"{kind_article} {kind} RLS leak",
+        table=table,
+        policy_line=f"Policy: {_doc_safe(policy.name)}  {_doc_safe(policy_clause)}",
+        leak=_witness_phrase(witness, mode),
+        filename=pytest_filename,
+        assert_doc=assert_doc,
+        setup=setup,
+        query=leak_query,
+        test_name=f"test_{stem}_{test_suffix}",
+        leak_body=leak_body,
+    )
     return ReproArtifact(
         stem=stem,
         sql=sql,
@@ -1221,6 +1284,245 @@ def test_{stem}_{test_suffix}() -> None:
         sql_filename=f"{stem}.sql",
         pytest_filename=pytest_filename,
     )
+
+
+_WRITE_VERB = {"INSERT": "inserted", "UPDATE": "updated", "DELETE": "deleted"}
+
+
+def _write_policy_statement(policy: Policy, qtbl: str) -> str:
+    roles = ", ".join(
+        "PUBLIC" if _is_public(r) else quote_ident(r) for r in _policy_roles(policy)
+    )
+    return (
+        f"CREATE POLICY {quote_ident(policy.name)} ON {qtbl}"
+        + ("" if policy.permissive else " AS RESTRICTIVE")
+        + f"\n    FOR {policy.command} TO {roles}"
+        + (f"\n    USING ({policy.using_sql})" if policy.using_sql else "")
+        + (f"\n    WITH CHECK ({policy.with_check_sql})" if policy.with_check_sql else "")
+        + ";"
+    )
+
+
+def build_anon_write_repro(
+    table: Table,
+    proof: PolicyProof,
+    auth_functions: set[str] | None = None,
+    *,
+    held_roles: frozenset[str] = frozenset({"anon", "PUBLIC"}),
+    stem: str | None = None,
+) -> ReproArtifact:
+    """The .sql + pytest reproduction of one ``anon-write`` leak.
+
+    `proof.path` says how the write gets through. The script recreates the
+    policies that let it (an UPDATE may need two) and every restrictive policy
+    on the same command that binds them, puts the row to change in the table,
+    and runs the command as that anonymous session. `held_roles` are the roles
+    whose policies apply to `proof.path.role`."""
+    path, command = proof.path, proof.command
+    if path is None or command is None:
+        raise ValueError("build_anon_write_repro requires a leaking anon-write proof")
+    if not table.column_details:
+        raise ValueError(
+            "build_anon_write_repro requires the table's column_details; "
+            f"{table.qualified_name} has none."
+        )
+    names = {side[0] for side in (path.existing, path.new) if side is not None}
+    on_command = [p for p in table.policies if p.command in ("ALL", command)]
+    admitting = [p for p in on_command if p.permissive and p.name in names]
+    floors = [
+        f
+        for f in on_command
+        if not f.permissive
+        and any(_is_public(r) or r in held_roles for r in _policy_roles(f))
+    ]
+    policies = admitting + floors
+    clauses = [(p.using_ast, p.with_check_ast) for p in policies]
+    auth = set(auth_functions) if auth_functions is not None else set(DEFAULT_AUTH_FUNCTIONS)
+    auth |= set(_referenced_function_arities(clauses))
+    if stem is None:
+        stem = _compute_stem(table.schema, table.name, f"{proof.policy}_{command}")
+
+    qtbl = quote_ident(f"repro_{table.name}")
+    runner = quote_ident(_RUNNER_ROLE)
+    named = sorted(
+        {r for p in policies for r in _policy_roles(p) if not _is_public(r)}
+    )
+    setup = _auth_stub_statements(table, clauses, auth)
+    setup += [_create_role_statement(r) for r in (_RUNNER_ROLE, *named)]
+    setup.append(f"ALTER ROLE {runner} NOSUPERUSER NOBYPASSRLS;")
+    # A policy TO a role binds its members, so a membership is enough.
+    setup += [
+        f"GRANT {quote_ident(r)} TO {runner};" for r in named if r in held_roles
+    ]
+    setup.append(_create_table_statement(table, qtbl))
+    setup.append(f"GRANT {command} ON {qtbl} TO {runner};")
+
+    existing = (path.existing[1] if path.existing else {}) or {}
+    new = (path.new[1] if path.new else {}) or {}
+    row, unpinned, null_fallback = _row_columns(
+        table, new if command == "INSERT" else existing
+    )
+    if command == "INSERT":
+        query = _insert_stmt(qtbl, row)
+    else:
+        # Before RLS is on, so the row is there whoever owns the table.
+        _insert_row(setup, qtbl, row)
+        query = f"DELETE FROM {qtbl};"
+    if command == "UPDATE":
+        written, more, _ = _row_columns(table, new)
+        unpinned += [n for n in more if n not in unpinned]
+        sets = [(n, v) for n, v in written if n in new] or row[:1] or [
+            (table.column_details[0].name, "NULL")
+        ]
+        assigned = ", ".join(f"{quote_ident(n)} = {v}" for n, v in sets)
+        query = f"UPDATE {qtbl} SET {assigned};"
+    setup.append(f"ALTER TABLE {qtbl} ENABLE ROW LEVEL SECURITY;")
+    setup.append(f"ALTER TABLE {qtbl} FORCE ROW LEVEL SECURITY;")
+    setup += [_write_policy_statement(p, qtbl) for p in policies]
+    setup += _anon_session_statements(path.anon_key, dict(path.gucs))
+    setup.append(f"SET LOCAL ROLE {runner};")
+
+    sides = [side[1] for side in (path.existing, path.new) if side is not None]
+    conditional = any(witness is None for witness in sides)
+    verb = _WRITE_VERB[command]
+    if conditional:
+        leak = f"some rows can be anonymously {verb} (no single row characterizes them)"
+    elif sides[0]:
+        pairs = ", ".join(f"{k}={v!r}" for k, v in sorted(sides[0].items()))
+        leak = f"a row with {pairs} can be anonymously {verb}"
+    else:
+        leak = f"any row can be anonymously {verb}"
+    caveats = ""
+    if conditional:
+        caveats += (
+            "-- NOTE: this is a CONDITIONAL leak - the placeholder row may not\n"
+            "-- satisfy the policies; edit the values to ones that do.\n"
+        )
+    if unpinned:
+        caveats += (
+            f"-- NOTE: column(s) {', '.join(unpinned)} were left symbolic by the\n"
+            "-- proof and use a placeholder. If the write is refused they matter:\n"
+            "-- edit them to a value that leaks.\n"
+        )
+    if null_fallback:
+        caveats += (
+            f"-- NOTE: NOT NULL column(s) {', '.join(null_fallback)} have an\n"
+            "-- unrecognized type and use a NULL placeholder.\n"
+        )
+    uncounted = [
+        f.name
+        for f in floors
+        if not all(_floor_applies(p, f, "anon") for p in admitting)
+    ]
+    if uncounted:
+        caveats += (
+            f"-- NOTE: the proof does not count {_one_line(', '.join(uncounted))}, a\n"
+            "-- restrictive policy TO other roles than the leaking one; if it refuses\n"
+            "-- the write, there is no leak.\n"
+        )
+    if custom := _custom_auth_functions(auth):
+        caveats += (
+            f"-- NOTE: custom function(s) {', '.join(custom)} are stubbed to return\n"
+            "-- NULL; adjust the return type if CREATE POLICY type-errors.\n"
+        )
+    policy_line = "Policy: " + ", ".join(_one_line(p.name) for p in policies)
+    sql = (
+        "-- pgrls verify --emit-repro: anonymous-write leak reproduction\n"
+        f"-- Table:  {_one_line(table.qualified_name)}\n"
+        f"-- {policy_line}\n"
+        f"-- Leak:   {_one_line(leak)}\n"
+        f"-- The final {command} runs as an anonymous, non-superuser session and goes\n"
+        "-- through. The script grants the table privilege itself: only the policies\n"
+        "-- are under test. Runs in a throwaway database (everything is rolled back).\n"
+        + caveats
+        + "\nBEGIN;\n\n"
+        + "\n".join(setup)
+        + f"\n\n{query}  -- ⇐ LEAK: goes through (1 row)\n\nROLLBACK;\n"
+    )
+    doc = (
+        f"The test asserts the anonymous {command} goes through. NOTE: this is a\n"
+        "CONDITIONAL leak (see the Leak line above) — the placeholder row may not\n"
+        "satisfy the policies, so the test can fail until you hand-edit it.\n"
+        "Everything is rolled back."
+        if conditional
+        else f"The test asserts the anonymous {command} goes through — i.e. it PASSES\n"
+        "while the leak exists and FAILS once the policies are fixed. Everything is\n"
+        "rolled back."
+    )
+    filename = f"test_{stem}.py"
+    return ReproArtifact(
+        stem=stem,
+        sql=sql,
+        pytest=_pytest_source(
+            what=f"an anonymous-write ({command}) RLS leak",
+            table=table,
+            policy_line=_doc_safe(policy_line),
+            leak=leak,
+            filename=filename,
+            assert_doc=doc,
+            setup=setup,
+            query=query,
+            test_name=f"test_{stem}_anon_write_leak",
+            leak_body=(
+                "            try:\n"
+                "                cur.execute(_LEAK_QUERY)\n"
+                "                admitted = cur.rowcount == 1\n"
+                "            except psycopg.errors.InsufficientPrivilege:\n"
+                "                admitted = False  # a policy refused the new row\n"
+                "        conn.rollback()\n"
+                "    assert admitted, (\n"
+                '        "anonymous-write leak did NOT reproduce — the policies may "\n'
+                '        "already be fixed, or the reproduction needs a hand-edit."\n'
+                "    )"
+            ),
+        ),
+        sql_filename=f"{stem}.sql",
+        pytest_filename=filename,
+    )
+
+
+def _emit_anon_write_repros(
+    schema: Schema, verification: Verification, auth_functions: set[str] | None
+) -> list[ReproArtifact]:
+    """One reproduction per command and set of policies that lets it through:
+    an UPDATE two policies let through together leaks in both, once."""
+    tables = {t.qualified_name: t for t in schema.tables}
+    artifacts: list[ReproArtifact] = []
+    seen: set[tuple[str, str | None, frozenset[str]]] = set()
+    stems: set[str] = set()
+    for tv in verification.tables:
+        for proof in tv.proofs:
+            path = proof.path
+            if path is None:  # not a leak, or an exempt role: no policy to show
+                continue
+            names = frozenset(s[0] for s in (path.existing, path.new) if s is not None)
+            key = (tv.qualified_name, proof.command, names)
+            if key in seen:
+                continue
+            seen.add(key)
+            table = tables[tv.qualified_name]
+            label = f"{proof.policy}_{proof.command}"
+            stem = _compute_stem(table.schema, table.name, label)
+            if stem in stems:
+                stem = _distinct_stem(stem, table, label)
+            stems.add(stem)
+            artifacts.append(
+                build_anon_write_repro(
+                    table, proof, auth_functions, stem=stem,
+                    held_roles=_anon_reachable_roles(schema, {path.role})[0],
+                )
+            )
+    return artifacts
+
+
+def _distinct_stem(stem: str, table: Table, label: str) -> str:
+    """Distinct (schema, table, policy) triples can sanitize to the same stem
+    (e.g. "my-doc" and "my_doc"); disambiguate with a deterministic suffix so
+    neither artifact silently overwrites the other on disk."""
+    digest = hashlib.sha1(
+        f"{table.schema}.{table.name}.{label}".encode()
+    ).hexdigest()[:8]
+    return f"{stem}_{digest}"
 
 
 def _py_str(s: str) -> str:
@@ -1249,8 +1551,11 @@ def emit_repros(
     ``WITH CHECK`` and emits a cross-tenant-INSERT reproduction (only for
     INSERT-representable ``FOR INSERT`` / ``FOR ALL`` leaks — a ``FOR UPDATE``
     /``DELETE``-only leak is skipped, not mis-reproduced by an INSERT);
-    ``"anon"`` (default) emits the anonymous-read reproduction.
+    ``"anon"`` (default) emits the anonymous-read reproduction;
+    ``"anon-write"`` emits one per command an anonymous session gets through.
     """
+    if mode == "anon-write":
+        return _emit_anon_write_repros(schema, verification, auth_functions)
     tables = {t.qualified_name: t for t in schema.tables}
     artifacts: list[ReproArtifact] = []
     seen_stems: set[str] = set()
@@ -1299,14 +1604,7 @@ def emit_repros(
                     continue
             stem = _compute_stem(table.schema, table.name, policy.name)
             if stem in seen_stems:
-                # Distinct (schema, table, policy) triples can sanitize to the
-                # same stem (e.g. "my-doc" and "my_doc"); disambiguate with a
-                # deterministic suffix so neither artifact silently overwrites
-                # the other when the CLI writes them to disk.
-                digest = hashlib.sha1(
-                    f"{table.schema}.{table.name}.{policy.name}".encode()
-                ).hexdigest()[:8]
-                stem = f"{stem}_{digest}"
+                stem = _distinct_stem(stem, table, policy.name)
             seen_stems.add(stem)
             artifacts.append(
                 build_repro(

@@ -31,6 +31,7 @@ from pgrls.model import (
     Table,
     View,
 )
+from pgrls.probe import run_probe
 from pgrls.verify import (
     PolicyProof,
     TableVerdict,
@@ -4986,20 +4987,34 @@ def test_anon_write_against_compares_each_command() -> None:
     assert diff_verifications(both, form).fixed_leaks == ("public.t (DELETE)",)
 
 
-@pytest.mark.parametrize("option", [["--probe"], ["--emit-repro", "out"]])
-def test_anon_write_rejects_the_live_options(option) -> None:
-    result = CliRunner().invoke(
-        main,
-        ["verify", "--mode", "anon-write", "--database-url", "postgresql://x", *option],
+@requires_z3
+def test_anon_write_leak_says_who_gets_it_through_and_how() -> None:
+    v = _anon_write(
+        _policy("o = 'old'", name="a", command="UPDATE", with_check="false"),
+        _policy(
+            "false", name="b", command="UPDATE",
+            with_check="auth.role() = 'anon' AND o = 'new'", roles=("anon",),
+        ),
     )
-    assert result.exit_code == 2
-    assert f"{option[0]} is not supported with --mode anon-write" in result.output
+    paths = {p.policy: p.path for p in v.tables[0].proofs if p.verdict == "leak"}
+    assert set(paths) == {"a", "b"}
+    for path in paths.values():
+        assert path is not None
+        assert (path.role, path.anon_key) == ("anon", True)
+        assert path.existing == ("a", {"o": "old"})
+        assert path.new == ("b", {"o": "new"})
+    [insert, _, delete] = _anon_write(_policy("true")).tables[0].proofs
+    assert insert.path is not None and delete.path is not None
+    assert (insert.path.existing, insert.path.new) == (None, ("p", {}))
+    assert (delete.path.existing, delete.path.new) == (("p", {}), None)
+    assert all(p.path is None for p in _anon_write(_policy(_OWN)).tables[0].proofs)
 
 
 @requires_z3
 @requires_docker
 def test_anon_write_matches_what_postgres_does(pg_url: str) -> None:
-    """Random policy sets: the verdict per command is what `anon` can do."""
+    """Random policy sets: the verdict per command is what `anon` can do, and
+    `--probe` sees the same."""
     rng = random.Random(7)
     clauses = [None, "true", "false", _OWN, "auth.uid() IS NULL", "o = 'pub'",
                "auth.uid() IS NULL OR " + _OWN]
@@ -5035,7 +5050,15 @@ def test_anon_write_matches_what_postgres_does(pg_url: str) -> None:
                         + (f" USING ({using})" if using else "")
                         + (f" WITH CHECK ({check})" if check else "")
                     )
-            v = build_verification(introspect(conn, schemas=["aw"]), mode="anon-write")
+            schema = introspect(conn, schemas=["aw"])
+            v = build_verification(schema, mode="anon-write")
+            with psycopg.connect(pg_url) as probe_conn:
+                probe = run_probe(probe_conn, schema, v, mode="anon-write")
+            assert {(r.static_verdict, r.agreement) for r in probe.results} == {
+                ("leak", "leak_confirmed"),
+                ("isolated", "agree"),
+                ("isolated", "skipped"),  # no permissive write policy
+            }
             for t in v.tables:
                 proven = {
                     c: _commands(replace(v, tables=(t,)))[c]
