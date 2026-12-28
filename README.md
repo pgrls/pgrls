@@ -65,6 +65,7 @@ Postgres, no container) and checks what it can determine from the SQL alone:
 ```bash
 pgrls lint --sql-file schema.sql                 # repeat --sql-file per file (order matters)
 cat migrations/*.sql | pgrls lint --sql-file -   # or pipe a concatenated diff
+pgrls lint --sql-file schema.sql --format github # annotate the file and line on the PR
 pgrls snapshot --sql-file schema.sql -o schema.json  # snapshot from DDL, no DB
 pgrls fix --sql-file schema.sql > fixes.sql      # emit-only offline
 pgrls generate --sql-file schema.sql             # scaffold RLS offline
@@ -1104,10 +1105,26 @@ jobs:
           sarif_file: pgrls.sarif
 ```
 
-The SARIF upload puts findings inline on the PR as code-scanning
-alerts — no extra dashboard plumbing. Use `--format json` instead
-of `--format sarif` if you want to pipe to `jq`, build your own
-dashboard, or keep the report as a build artifact.
+The SARIF upload turns findings into code-scanning alerts — no extra
+dashboard plumbing. Use `--format json` instead of `--format sarif` if you
+want to pipe to `jq`, build your own dashboard, or keep the report as a build
+artifact.
+
+A live database has no source lines. To see findings on the lines of the PR
+diff, lint the SQL files themselves (no database, no upload step):
+
+```yaml
+      - name: Annotate the migrations
+        run: |
+          args=()
+          for f in migrations/*.sql; do args+=(--sql-file "$f"); done
+          pgrls lint "${args[@]}" --format github
+```
+
+Each annotation is on the statement that defines the table or policy: its last
+`CREATE`, or the `ALTER POLICY` that last wrote the policy's predicate.
+`--format sarif` carries the same files and lines. Offline runs skip the rules
+that need a live catalog, so keep the database run too.
 
 ## Roadmap
 

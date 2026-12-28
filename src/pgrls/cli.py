@@ -121,6 +121,7 @@ from pgrls.rules import (
     default_registry,
     load_extra_rules,
 )
+from pgrls.source_spans import with_sources
 from pgrls.violations import (
     ALL_SEVERITIES,
     Severity,
@@ -589,9 +590,10 @@ def lint(
     # auto-exclude (so they don't run) and the gating-skipped notice / coverage
     # gate below, keeping the two consistent.
     schema_source_inert: frozenset[str] = frozenset()
+    sql_texts: list[tuple[str, str]] = []
     offline = _resolve_offline_schema(
         sql_file=sql_file, snapshot=snapshot, schemas_csv=schemas, command="lint",
-        config_path=config_path,
+        config_path=config_path, texts=sql_texts,
     )
     if offline is not None:
         if use_migrations or db_url_explicit:
@@ -764,6 +766,8 @@ def lint(
         if schema_source is not None and output_format == "json"
         else None
     )
+    if output_format in ("github", "sarif"):
+        displayed = with_sources(displayed, sql_texts)
     report = format_violations(
         displayed,
         format=output_format,
@@ -952,10 +956,12 @@ def _resolve_offline_schema(
     command: WarnCommand,
     config_path: str | None = None,
     migrations: bool = False,
+    texts: list[tuple[str, str]] | None = None,
 ) -> tuple[Schema, SchemaSource, int | None] | None:
     """Build a Schema from --sql-file / --snapshot, or return None.
     `migrations`: the files are a migration directory's, each applied in a
     session of its own (as a migration runner does), not one psql session.
+    `texts`, if given, receives each --sql-file input read, as (path, text).
 
     Returns `(schema, source, snapshot_version)` — `snapshot_version` is the
     declared format version of a --snapshot source (used to scope which
@@ -1040,6 +1046,8 @@ def _resolve_offline_schema(
                     "leaves. End the transaction in the file."
                 )
             parts.append(chunk)
+            if texts is not None:
+                texts.append((entry, chunk))
         # A migration runner applies each file in a session of its own (the
         # Supabase CLI resets each one), so a baseline dump's empty
         # search_path does not reach the files after it. psql runs a last

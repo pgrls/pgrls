@@ -15,6 +15,10 @@ finding's "Path". Schema-wide findings (no specific table) use
 the literal `(schema-wide)` sentinel — readable in the GitHub UI
 and unambiguous (no real qualified name contains parentheses).
 
+`pgrls lint --sql-file` reads source text, so there the same location
+also carries a `physicalLocation`: the file, and the region of the
+statement that defines the object.
+
 Severity mapping:
 
     pgrls.severity → SARIF level
@@ -27,10 +31,12 @@ Severity mapping:
 from __future__ import annotations
 
 import json
+from pathlib import PurePath
 from typing import Any
+from urllib.parse import quote
 
 from pgrls import __version__
-from pgrls.violations import Severity, Violation
+from pgrls.violations import Severity, SourceLocation, Violation
 
 _SCHEMA = (
     "https://docs.oasis-open.org/sarif/sarif/v2.1.0/cos02/schemas/"
@@ -43,23 +49,21 @@ def format_sarif(violations: list[Violation]) -> str:
     rules = _rule_descriptors(violations)
     rule_index_by_id = {r["id"]: i for i, r in enumerate(rules)}
     results = [_result(v, rule_index_by_id) for v in violations]
-    doc = {
-        "version": "2.1.0",
-        "$schema": _SCHEMA,
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "pgrls",
-                        "version": __version__,
-                        "informationUri": _INFORMATION_URI,
-                        "rules": rules,
-                    }
-                },
-                "results": results,
+    run: dict[str, Any] = {
+        "tool": {
+            "driver": {
+                "name": "pgrls",
+                "version": __version__,
+                "informationUri": _INFORMATION_URI,
+                "rules": rules,
             }
-        ],
+        },
+        "results": results,
     }
+    if any(v.source is not None for v in violations):
+        # §3.14.17: how the regions count columns.
+        run["columnKind"] = "utf16CodeUnits"
+    doc = {"version": "2.1.0", "$schema": _SCHEMA, "runs": [run]}
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -152,9 +156,12 @@ def _result(
     # (text/markdown/github/junit/pr_comment/html) all emit for `""`,
     # so the SARIF run agrees with them on that finding.
     fqn = v.location if v.location else "(schema-wide)"
-    out["locations"] = [
-        {"logicalLocations": [{"fullyQualifiedName": fqn}]}
-    ]
+    location: dict[str, Any] = {
+        "logicalLocations": [{"fullyQualifiedName": fqn}]
+    }
+    if v.source is not None:
+        location["physicalLocation"] = _physical_location(v.source)
+    out["locations"] = [location]
     # The raw 4-way diff classification goes in the SARIF property bag
     # (§3.27.x `result.properties`) — additive and ignored by consumers
     # that don't read it, but it lets a CI pipeline split breaking from
@@ -163,6 +170,22 @@ def _result(
     if v.classification is not None:
         out["properties"] = {"classification": v.classification}
     return out
+
+
+def _physical_location(source: SourceLocation) -> dict[str, Any]:
+    path = PurePath(source.path)
+    # A relative reference is resolved against the repository; its `:` and
+    # `%` are escaped too, or `a:b.sql` would read as a URI scheme.
+    uri = path.as_uri() if path.is_absolute() else quote(source.path)
+    return {
+        "artifactLocation": {"uri": uri},
+        "region": {
+            "startLine": source.start_line,
+            "startColumn": source.start_column,
+            "endLine": source.end_line,
+            "endColumn": source.end_column,
+        },
+    }
 
 
 def _level(severity: Severity) -> str:

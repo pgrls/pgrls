@@ -14,6 +14,7 @@ __all__ = [
     "ALL_SEVERITIES",
     "SEVERITY_ORDER",
     "Severity",
+    "SourceLocation",
     "Violation",
     "coerce_severity",
     "is_at_or_above",
@@ -62,6 +63,22 @@ def coerce_severity(value: str) -> Severity:
 
 
 @dataclass(frozen=True)
+class SourceLocation:
+    """The statement in a SQL file that defines a finding's object.
+
+    Lines and columns are 1-based; `end_column` is the one after the last
+    character. Columns count UTF-16 code units. `path` uses `/`, relative to
+    the repository when the file is in it.
+    """
+
+    path: str
+    start_line: int
+    start_column: int
+    end_line: int
+    end_column: int
+
+
+@dataclass(frozen=True)
 class Violation:
     rule_id: str
     severity: Severity
@@ -90,6 +107,12 @@ class Violation:
     # `counterexample` (keep the frozen dataclass hashable / equality
     # stable).
     classification: str | None = field(
+        default=None, compare=False, hash=False
+    )
+    # Where the SQL defines the object, set only by `pgrls lint --sql-file`
+    # for the formats that point at source (github / sarif). `compare=False`:
+    # moving a statement does not make it another finding.
+    source: SourceLocation | None = field(
         default=None, compare=False, hash=False
     )
 

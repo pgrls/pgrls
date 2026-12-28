@@ -1111,11 +1111,14 @@ These are intentional in the current release. Do not invent capabilities.
   `--format github` (GitHub Actions workflow commands —
   `::error` / `::warning` / `::notice` — so findings surface as
   run annotations; severity maps error→error, warning→warning,
-  info→notice, and a clean run emits nothing). The github format
-  carries no `file=`/`line=` source ranges yet — even with
-  `--sql-file` (where source text exists), range-pinned annotations are a
-  follow-on; annotations currently land in the run summary rather
-  than pinned to a diff hunk. `--format junit` emits a JUnit XML
+  info→notice, and a clean run emits nothing). With
+  `--sql-file FILE`, github and sarif findings carry the file and lines
+  of the statement that defines the object (the last `CREATE`, or the
+  `ALTER POLICY` that last wrote the predicate), so they land on the PR
+  diff; repeat `--sql-file` per migration rather than piping them, since
+  stdin has no file to name. Every other source (a live database,
+  `--migrations`, `--snapshot`) has no line to give, and its github
+  annotations land in the run summary. `--format junit` emits a JUnit XML
   report (one `<testcase>` per finding under a `pgrls` suite) so
   findings show in a CI run's test-report UI; the process exit code
   (`--fail-on`), not the report, gates the build. `--format gitlab`

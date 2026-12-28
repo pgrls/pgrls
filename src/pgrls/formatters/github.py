@@ -11,14 +11,19 @@ Actions run:
 Severity maps to the three annotation levels GitHub renders:
 `error` → `::error`, `warning` → `::warning`, `info` → `::notice`.
 
-**No `file=` / `line=`.** GitHub shows annotations *inline on the
-PR diff* only when they carry a file + line, and renders them in the
-run's annotation summary otherwise. pgrls lints a live database, not
-source text — it has no reliable mapping from a policy back to the
-migration file and line that defined it — so the annotations land in
-the run summary (still surfaced on the PR's "Checks" tab), not pinned
-to a diff hunk. The `title` carries the rule id and qualified
-location so each annotation is self-describing.
+**`file=` / `line=` come from `--sql-file`.** GitHub shows an annotation
+inline on the PR diff only when it carries a file and line, and renders
+it in the run's annotation summary otherwise. `pgrls lint --sql-file`
+reads source text, so its findings name the statement that defines the
+object:
+
+    ::error file=db/schema.sql,line=12,endLine=14,title=SEC004 …
+
+A live database, a snapshot, or SQL piped to stdin has no file to point
+at, so those annotations land in the run summary (still surfaced on the
+PR's "Checks" tab). The `title` carries the rule id and qualified
+location so each annotation is self-describing either way. No `col=`:
+GitHub rejects columns on an annotation that spans lines.
 
 Message and title text are escaped per GitHub's workflow-command
 rules so a `%`, newline, `:`, or `,` in a rule message or a quoted
@@ -61,7 +66,7 @@ def _escape_data(text: str) -> str:
 
 
 def _escape_property(text: str) -> str:
-    """Escape a property value (the `title=`).
+    """Escape a property value (`title=`, `file=`).
 
     Mirrors `@actions/core`'s `escapeProperty`: the data escapes
     plus `:` and `,`, which delimit the command header
@@ -112,7 +117,13 @@ def format_github(violations: list[Violation]) -> str:
             f"{v.rule_id} {_location_for_title(v.location)}"
         )
         message = _escape_data(v.message)
-        lines.append(f"::{command} title={title}::{message}")
+        where = ""
+        if v.source is not None:
+            where = (
+                f"file={_escape_property(v.source.path)},"
+                f"line={v.source.start_line},endLine={v.source.end_line},"
+            )
+        lines.append(f"::{command} {where}title={title}::{message}")
     if not lines:
         return ""
     return "\n".join(lines) + "\n"

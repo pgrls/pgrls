@@ -493,3 +493,14 @@ def test_spans_resolve_names_on_the_search_path_the_buffer_sets():
             "CREATE TABLE profiles (id int);\n")
     (diag,) = [d for d in diagnose(text) if d.code == "SEC001"]
     assert diag.range.start.line == 2
+
+
+def test_ranges_follow_a_recreated_policy_and_a_renamed_table():
+    text = ("CREATE TABLE t (id int);\n"
+            "CREATE POLICY p ON t USING (id = 1);\n"
+            "DROP POLICY p ON t;\n"
+            "CREATE POLICY p ON t USING (true);\n"
+            "ALTER TABLE t RENAME TO u;\n")
+    lines = {d.code: d.range.start.line for d in diagnose(text)}
+    assert lines["SEC008"] == 3  # not the dropped one on line 1
+    assert lines["SEC032"] == 0
