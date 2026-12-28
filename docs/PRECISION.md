@@ -12,8 +12,8 @@ The negatives are deliberately **adversarial** — `coalesce()`-wrapped auth che
 
 ## Headline
 
-- **80** cases (40 positive, 40 negative/near-miss)
-- **52** true positives, **0** false positives, **0** false negatives
+- **102** cases (52 positive, 50 negative/near-miss)
+- **68** true positives, **0** false positives, **0** false negatives
 - **Precision:** 100.0%
 - **Recall:** 100.0%
 
@@ -41,6 +41,10 @@ Only rules with activity (≥1 expected or fired) are shown.
 | SEC010 | 1 | 0 | 0 | 100.0% | 100.0% |
 | SEC011 | 1 | 0 | 0 | 100.0% | 100.0% |
 | SEC012 | 1 | 0 | 0 | 100.0% | 100.0% |
+| SEC013 | 1 | 0 | 0 | 100.0% | 100.0% |
+| SEC014 | 6 | 0 | 0 | 100.0% | 100.0% |
+| SEC015 | 1 | 0 | 0 | 100.0% | 100.0% |
+| SEC017 | 1 | 0 | 0 | 100.0% | 100.0% |
 | SEC018 | 1 | 0 | 0 | 100.0% | 100.0% |
 | SEC019 | 1 | 0 | 0 | 100.0% | 100.0% |
 | SEC020 | 1 | 0 | 0 | 100.0% | 100.0% |
@@ -62,5 +66,12 @@ Only rules with activity (≥1 expected or fired) are shown.
 | SEC038 | 5 | 0 | 0 | 100.0% | 100.0% |
 | SEC039 | 1 | 0 | 0 | 100.0% | 100.0% |
 | SEC040 | 1 | 0 | 0 | 100.0% | 100.0% |
+| SEC042 | 1 | 0 | 0 | 100.0% | 100.0% |
+| SEC046 | 1 | 0 | 0 | 100.0% | 100.0% |
 | SEC049 | 1 | 0 | 0 | 100.0% | 100.0% |
+| SEC055 | 1 | 0 | 0 | 100.0% | 100.0% |
+| VIEW001 | 1 | 0 | 0 | 100.0% | 100.0% |
+| VIEW002 | 1 | 0 | 0 | 100.0% | 100.0% |
+| VIEW003 | 1 | 0 | 0 | 100.0% | 100.0% |
+| VIEW004 | 1 | 0 | 0 | 100.0% | 100.0% |
 

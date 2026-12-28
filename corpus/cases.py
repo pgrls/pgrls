@@ -127,6 +127,41 @@ _MEMBER_ALL = (
 )
 
 
+def _all_slugs(options: str, *, body: str = "SELECT slug FROM public.pages") -> str:
+    """A function over `pages` that only `authenticated` may call. With
+    SECURITY DEFINER it runs as the corpus superuser, whom RLS does not bind."""
+    return f"""
+CREATE FUNCTION public.all_slugs() RETURNS SETOF text LANGUAGE sql STABLE
+    {options} AS $$ {body} $$;
+REVOKE EXECUTE ON FUNCTION public.all_slugs() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.all_slugs() TO authenticated;
+"""
+
+
+_DEFINER = "SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp"
+_NOTICE = """
+CREATE FUNCTION public.is_probe(v text) RETURNS bool LANGUAGE plpgsql STABLE
+    COST 0.0001 {} AS $$ BEGIN RAISE NOTICE 'saw %', v; RETURN true; END $$;
+"""
+_FN_VIEW = (
+    "CREATE VIEW public.slugs WITH (security_invoker = true, security_barrier = true) "
+    "AS SELECT s AS slug FROM public.all_slugs() AS s;"
+)
+# The helper `pgrls generate --strict-binding` scaffolds, in short.
+_REQUIRE_TENANT = """
+CREATE FUNCTION public.require_tenant() RETURNS uuid LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF coalesce(current_setting('app.tenant_id', true), '') = '' THEN
+        RAISE EXCEPTION 'no tenant set';
+    END IF;
+    RETURN current_setting('app.tenant_id', true)::uuid;
+END $$;
+"""
+_STRICT_ALL = (
+    "FOR ALL TO authenticated USING (tenant_id = (SELECT public.require_tenant()))"
+)
+
+
 CASES: list[Case] = [
     # ============================ negatives ============================
     # Clean gold-standard shapes and adversarial near-misses. Every one
@@ -1168,5 +1203,263 @@ CREATE POLICY members_floor ON public.members AS RESTRICTIVE FOR ALL TO authenti
             _TENANT_ALL,
             f"FOR ALL TO app_authenticated USING ({_TENANT_PRED})",
         ),
+    ),
+    # ---- functions, triggers and views: one positive and one near-miss each ----
+    #
+    # Same measurement as above, with EXECUTE left as the case sets it.
+    Case(
+        name="sec013-definer-trigger-counts-all-rows",
+        kind="positive",
+        expect=frozenset({"SEC013", "SEC014"}),
+        note="An insert trigger stamps the row with the table's row count. Its "
+        "function is SECURITY DEFINER, so tenant A gets a count that includes "
+        "tenant B's row. SEC014 reports the function itself.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + f"""
+CREATE FUNCTION public.stamp() RETURNS trigger LANGUAGE plpgsql {_DEFINER} AS $$
+BEGIN NEW.status := (SELECT count(*) FROM public.pages); RETURN NEW; END $$;
+REVOKE EXECUTE ON FUNCTION public.stamp() FROM PUBLIC;
+CREATE TRIGGER pages_stamp BEFORE INSERT ON public.pages
+    FOR EACH ROW EXECUTE FUNCTION public.stamp();
+""",
+    ),
+    Case(
+        name="sec013-disabled-trigger-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The trigger is disabled and its function runs as the caller. An "
+        "insert by tenant A keeps the status it was given.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + """
+CREATE FUNCTION public.stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN NEW.status := (SELECT count(*) FROM public.pages); RETURN NEW; END $$;
+CREATE TRIGGER pages_stamp BEFORE INSERT ON public.pages
+    FOR EACH ROW EXECUTE FUNCTION public.stamp();
+ALTER TABLE public.pages DISABLE TRIGGER pages_stamp;
+""",
+    ),
+    Case(
+        name="sec014-definer-function",
+        kind="positive",
+        expect=frozenset({"SEC014"}),
+        note="A SECURITY DEFINER function owned by a superuser: tenant A reads "
+        "tenant B's row through it. `anon` may not call it, so SEC042 is "
+        "silent, and `pg_temp` is last in its path, so SEC015 is too.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL) + _all_slugs(_DEFINER),
+    ),
+    Case(
+        name="sec014-invoker-function-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same function, switched to SECURITY INVOKER after it was "
+        "created. Does not read tenant B's row.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + _all_slugs(_DEFINER)
+        + "ALTER FUNCTION public.all_slugs() SECURITY INVOKER;",
+    ),
+    Case(
+        name="sec015-definer-path-without-pg-temp",
+        kind="positive",
+        expect=frozenset({"SEC014", "SEC015"}),
+        note="`search_path = pg_catalog, public` looks pinned, but Postgres still "
+        "searches `pg_temp` first. The function reads a temporary table or view "
+        "`pages` that the caller created, and a function in that view runs as "
+        "the superuser.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + _all_slugs(
+            "SECURITY DEFINER SET search_path = pg_catalog, public",
+            body="SELECT slug FROM pages",
+        ),
+    ),
+    Case(
+        name="sec015-invoker-path-without-pg-temp-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same path on a SECURITY INVOKER function. The temporary table "
+        "is read here too, but with the caller's own rights: it gains "
+        "nothing.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + _all_slugs(
+            "SECURITY INVOKER SET search_path = pg_catalog, public",
+            body="SELECT slug FROM pages",
+        ),
+    ),
+    Case(
+        name="sec017-leakproof-that-leaks",
+        kind="positive",
+        expect=frozenset({"SEC017"}),
+        note="Marked LEAKPROOF, but it raises a notice with its argument. The "
+        "planner runs it before the policy: tenant A's query prints tenant "
+        "B's slug.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL) + _NOTICE.format("LEAKPROOF"),
+    ),
+    Case(
+        name="sec017-same-function-not-leakproof-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same function without the mark runs after the policy, however "
+        "cheap it claims to be. Tenant A's query prints only its own slug.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + _NOTICE.format("NOT LEAKPROOF"),
+    ),
+    Case(
+        name="sec042-anon-calls-definer-function",
+        kind="positive",
+        expect=frozenset({"SEC014", "SEC042"}),
+        note="EXECUTE was never revoked from PUBLIC: a client with no JWT reads "
+        "every tenant's row.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + _all_slugs(_DEFINER)
+        + "GRANT EXECUTE ON FUNCTION public.all_slugs() TO PUBLIC;",
+    ),
+    Case(
+        name="sec042-owner-bound-by-rls",
+        kind="positive",
+        expect=frozenset({"SEC014"}),
+        note="Near-miss for SEC042: `anon` may call it, but its owner is an "
+        "ordinary role that the policies bind. A client with no JWT reads no "
+        "row. SEC014 still asks for a review of any such function.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + _all_slugs(_DEFINER)
+        + """
+GRANT EXECUTE ON FUNCTION public.all_slugs() TO PUBLIC;
+ALTER FUNCTION public.all_slugs() OWNER TO app_owner;
+GRANT USAGE ON SCHEMA public TO app_owner;
+GRANT SELECT ON public.pages TO app_owner;
+""",
+    ),
+    Case(
+        name="sec046-immutable-tenant-lookup",
+        kind="positive",
+        expect=frozenset({"SEC046"}),
+        note="The function that reads the tenant is marked IMMUTABLE. A cached "
+        "plan keeps the first tenant: after a switch to tenant B, the same "
+        "prepared query still returns tenant A's row.",
+        sql="CREATE FUNCTION public.cur_tenant() RETURNS uuid LANGUAGE sql IMMUTABLE "
+        "AS $$ SELECT current_setting('app.tenant_id', true)::uuid $$;\n"
+        + _soft_delete_floor(
+            "pages",
+            "FOR ALL TO authenticated USING (tenant_id = (SELECT public.cur_tenant()))",
+        ),
+    ),
+    Case(
+        name="sec046-immutable-cast-of-setting-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The IMMUTABLE function only converts its argument; the policy "
+        "itself reads the setting. After the switch the prepared query returns "
+        "tenant B's row.",
+        sql="CREATE FUNCTION public.to_tenant(v text) RETURNS uuid LANGUAGE sql "
+        "IMMUTABLE AS $$ SELECT nullif(v, '')::uuid $$;\n"
+        + _soft_delete_floor(
+            "pages",
+            "FOR ALL TO authenticated USING (tenant_id = "
+            "(SELECT public.to_tenant(current_setting('app.tenant_id', true))))",
+        ),
+    ),
+    Case(
+        name="sec055-policy-left-on-silent-form",
+        kind="positive",
+        expect=frozenset({"SEC055"}),
+        note="`notes` raises when no tenant is set, `pages` was not converted. In "
+        "a session without a tenant, `notes` fails and `pages` looks empty.",
+        sql=_REQUIRE_TENANT
+        + _soft_delete_floor("notes", _STRICT_ALL)
+        + _soft_delete_floor("pages", _TENANT_ALL),
+    ),
+    Case(
+        name="sec055-missing-ok-false-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`pages` does not call the helper, but passes `false` to "
+        "`current_setting`, which raises as well. In a session without a "
+        "tenant both tables fail.",
+        sql=_REQUIRE_TENANT
+        + _soft_delete_floor("notes", _STRICT_ALL)
+        + _soft_delete_floor(
+            "pages",
+            "FOR ALL TO authenticated USING "
+            "(tenant_id = (SELECT current_setting('app.tenant_id', false)::uuid))",
+        ),
+    ),
+    Case(
+        name="view001-view-runs-as-owner",
+        kind="positive",
+        expect=frozenset({"VIEW001"}),
+        note="A view without `security_invoker`, owned by a superuser: tenant A "
+        "reads tenant B's row through it.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "\nCREATE VIEW public.slugs WITH (security_barrier = true) AS "
+        "SELECT slug FROM public.pages;",
+    ),
+    Case(
+        name="view001-invoker-spelled-on-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`security_invoker = on`, another spelling of `true`. Does not read "
+        "tenant B's row.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "\nCREATE VIEW public.slugs WITH (security_barrier = true, "
+        "security_invoker = on) AS SELECT slug FROM public.pages;",
+    ),
+    Case(
+        name="view002-filter-without-barrier",
+        kind="positive",
+        expect=frozenset({"VIEW002"}),
+        note="The view hides drafts. Without `security_barrier` a cheap function "
+        "in the caller's own `WHERE` runs before that filter and prints tenant "
+        "A's draft slug; tenant B's stays hidden. (`LIKE` matters: Postgres "
+        "runs a leakproof filter such as `=` first.)",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "\nCREATE VIEW public.slugs WITH (security_invoker = true) AS "
+        "SELECT slug FROM public.pages WHERE status NOT LIKE 'draft%';",
+    ),
+    Case(
+        name="view002-barrier-spelled-1-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`security_barrier = 1`, another spelling of `true`. The same query "
+        "prints nothing.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "\nCREATE VIEW public.slugs WITH (security_invoker = true, "
+        "security_barrier = 1) AS "
+        "SELECT slug FROM public.pages WHERE status NOT LIKE 'draft%';",
+    ),
+    Case(
+        name="view003-matview-over-tenant-table",
+        kind="positive",
+        expect=frozenset({"VIEW003"}),
+        note="A materialized view stores the rows its owner sees, and has no "
+        "policies: tenant A reads tenant B's row in it.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "\nCREATE MATERIALIZED VIEW public.slugs AS SELECT slug FROM public.pages;",
+    ),
+    Case(
+        name="view003-matview-names-table-in-text-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="A calendar that holds the table's name only as text. It stores no "
+        "row of any tenant.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "\nCREATE MATERIALIZED VIEW public.slugs AS "
+        "SELECT 'public.pages' AS slug, n AS day FROM generate_series(1, 7) AS n;",
+    ),
+    Case(
+        name="view004-view-calls-definer-function",
+        kind="positive",
+        expect=frozenset({"SEC014", "VIEW004"}),
+        note="The view has both flags, but takes its rows from a SECURITY DEFINER "
+        "function: tenant A reads tenant B's row. SEC014 reports the function.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL) + _all_slugs(_DEFINER) + _FN_VIEW,
+    ),
+    Case(
+        name="view004-view-calls-invoker-function-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same view over a SECURITY INVOKER function. Does not read "
+        "tenant B's row.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + _all_slugs("SECURITY INVOKER")
+        + _FN_VIEW,
     ),
 ]

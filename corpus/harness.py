@@ -72,6 +72,10 @@ DO $$ BEGIN
     THEN CREATE ROLE app_authenticated NOLOGIN; END IF;
 END $$;
 DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='app_owner')
+    THEN CREATE ROLE app_owner NOLOGIN; END IF;
+END $$;
+DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='anon')
     THEN CREATE ROLE anon NOLOGIN; END IF;
 END $$;
