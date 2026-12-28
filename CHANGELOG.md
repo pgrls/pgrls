@@ -10,6 +10,21 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+### Added
+- **`pgrls lint --sql-file` names the file and lines in `--format github` and
+  `--format sarif`.** Findings now carry `file=` / `line=` / `endLine=`, or a
+  SARIF `physicalLocation`, so GitHub can tie each one to those lines. They point at the statement that defines the table or
+  policy: the last `CREATE`, or the `ALTER POLICY` that last wrote the
+  predicate. Paths are relative to the checkout (`GITHUB_WORKSPACE`, else the
+  current directory). SQL piped to stdin and every other source have no file to
+  name, and their reports are unchanged, as are the other formats.
+
+### Fixed
+- `pgrls lsp` underlines the statement that stands when a policy or table is
+  dropped and created again, renamed, or has its predicate rewritten by `ALTER
+  POLICY`, and a policy that shares its name with a granted column; it
+  underlined the first `CREATE`, the top of the file, or the `GRANT`.
+
 ## [0.60.1] - 2026-12-25
 
 ### Fixed
