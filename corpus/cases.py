@@ -84,6 +84,39 @@ def _clean_owner(table: str, *, pred: str = _OWNER_PRED, floor: bool = True) -> 
     return "\n".join(parts)
 
 
+def _soft_delete_floor(table: str, *policies: str) -> str:
+    """A tenant table with the given policies and a restrictive floor that is
+    not about tenants (`deleted_at IS NULL`).
+
+    `_clean_tenant`'s own floor would block a cross-tenant leak, so a case
+    built on it cannot show one. Here a policy that admits too much really
+    does, and SEC007 still stays quiet."""
+    return "\n".join([
+        f"CREATE TABLE public.{table} (id uuid PRIMARY KEY, tenant_id uuid NOT NULL, "
+        "owner_role name NOT NULL DEFAULT 'nobody', "
+        "slug text NOT NULL DEFAULT '', status text NOT NULL DEFAULT 'draft', "
+        "is_public bool NOT NULL DEFAULT false, settings jsonb, deleted_at timestamptz);",
+        f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;",
+        f"ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;",
+        *(
+            f"CREATE POLICY {table}_p{i} ON public.{table} {policy};"
+            for i, policy in enumerate(policies)
+        ),
+        f"CREATE POLICY {table}_floor ON public.{table} AS RESTRICTIVE "
+        "FOR ALL TO authenticated USING (deleted_at IS NULL);",
+        *(
+            f"CREATE INDEX ON public.{table} ({column});"
+            for column in (
+                "tenant_id", "owner_role", "slug", "status",
+                "is_public", "settings", "deleted_at",
+            )
+        ),
+    ])
+
+
+_TENANT_ALL = f"FOR ALL TO authenticated USING ({_TENANT_PRED})"
+
+
 CASES: list[Case] = [
     # ============================ negatives ============================
     # Clean gold-standard shapes and adversarial near-misses. Every one
@@ -436,5 +469,277 @@ CREATE INDEX ON public.flags (tenant_id);
 CREATE TABLE public.psql_exposed (id uuid PRIMARY KEY, body text);
 GRANT SELECT ON public.psql_exposed TO authenticated;
 """,
+    ),
+    # ---- policies that admit too much: one positive and one near-miss each ----
+    #
+    # Every note says what a caller of tenant A gets on Postgres (PG 15-18),
+    # with one row per tenant in the table and all table privileges granted.
+    Case(
+        name="sec008-leftover-read-all",
+        kind="positive",
+        expect=frozenset({"SEC005", "SEC008", "SEC038"}),
+        note="A leftover `FOR SELECT USING (true)` next to the real tenant "
+        "policy. Permissive policies OR together: reads tenant B's row. Two "
+        "documented companions: SEC005 (a constant names no column) and SEC038 "
+        "(true with no JWT as well; it does not look at `TO`).",
+        sql=_soft_delete_floor(
+            "pages", _TENANT_ALL, "FOR SELECT TO authenticated USING (true)"
+        ),
+    ),
+    Case(
+        name="sec008-public-flag-column-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`USING (is_public = true)` holds the literal `true`, but as an "
+        "operand: only rows marked public are shared. Does not read tenant "
+        "B's private row.",
+        sql=_soft_delete_floor(
+            "pages", _TENANT_ALL, "FOR SELECT TO authenticated USING (is_public = true)"
+        ),
+    ),
+    Case(
+        name="sec010-deny-by-policy",
+        kind="positive",
+        expect=frozenset({"SEC005", "SEC010"}),
+        note="`FOR DELETE USING (false)` meant to forbid deletes. It denies "
+        "nothing: the FOR ALL policy still admits them, so tenant A deletes "
+        "its own row. SEC005: a constant names no column.",
+        sql=_soft_delete_floor(
+            "pages", _TENANT_ALL, "FOR DELETE TO authenticated USING (false)"
+        ),
+    ),
+    Case(
+        name="sec010-false-operand-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`is_public = false` compares a column with the literal; it is not "
+        "a constant-false clause. Tenant A still deletes its own private row.",
+        sql=_soft_delete_floor(
+            "pages",
+            f"FOR ALL TO authenticated USING ({_TENANT_PRED} AND is_public = false)",
+        ),
+    ),
+    Case(
+        name="sec011-or-true-debug-branch",
+        kind="positive",
+        expect=frozenset({"SEC011", "SEC038"}),
+        note="The tenant check with a debug `OR true` left in: reads tenant "
+        "B's row. SEC038 proves the same: true with no JWT as well.",
+        sql=_soft_delete_floor(
+            "pages",
+            f"FOR ALL TO authenticated USING ({_TENANT_PRED} OR true) "
+            f"WITH CHECK ({_TENANT_PRED})",
+        ),
+    ),
+    Case(
+        name="sec011-or-column-is-true-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`OR is_public = true`: the disjunct depends on the row, so it is "
+        "not `OR true`. Does not read tenant B's private row.",
+        sql=_soft_delete_floor(
+            "pages",
+            f"FOR ALL TO authenticated USING ({_TENANT_PRED} OR is_public = true) "
+            f"WITH CHECK ({_TENANT_PRED})",
+        ),
+    ),
+    Case(
+        name="sec018-role-name-as-tenant-key",
+        kind="positive",
+        expect=frozenset({"SEC018"}),
+        note="Rows matched on `owner_role = current_user`. Every tenant shares "
+        "the `authenticated` role, so rows stamped with it are visible to "
+        "all: reads tenant B's row.",
+        sql=_soft_delete_floor(
+            "pages", "FOR ALL TO authenticated USING (owner_role = current_user)"
+        ),
+    ),
+    Case(
+        name="sec018-role-membership-escape-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`pg_has_role(current_user, …)` as an admin branch: a privilege "
+        "check, not a row key. `authenticated` is not a member, so it does "
+        "not read tenant B's row.",
+        sql=_soft_delete_floor(
+            "pages",
+            f"FOR ALL TO authenticated USING ({_TENANT_PRED} OR "
+            "pg_has_role(current_user, 'pg_read_all_data', 'MEMBER'))",
+        ),
+    ),
+    Case(
+        name="sec020-scoped-read-open-write",
+        kind="positive",
+        expect=frozenset({"SEC020"}),
+        note="Tenant `USING`, `WITH CHECK (true)`: does not read tenant B's row "
+        "but inserts one stamped with tenant B's id.",
+        sql=_soft_delete_floor("pages", f"{_TENANT_ALL} WITH CHECK (true)"),
+    ),
+    Case(
+        name="sec020-stricter-write-check-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`WITH CHECK` differs from `USING` because it is stricter (new "
+        "rows must also be private). An insert for tenant B is refused.",
+        sql=_soft_delete_floor(
+            "pages",
+            f"{_TENANT_ALL} WITH CHECK ({_TENANT_PRED} AND is_public = false)",
+        ),
+    ),
+    Case(
+        name="sec026-like-session-value",
+        kind="positive",
+        expect=frozenset({"SEC026"}),
+        note="`slug LIKE <session value>`: with the setting at `%` the pattern "
+        "matches every slug, and tenant B's row is read.",
+        sql=_soft_delete_floor(
+            "pages",
+            "FOR ALL TO authenticated USING "
+            "(slug LIKE (SELECT current_setting('app.slug', true)))",
+        ),
+    ),
+    Case(
+        name="sec026-like-literal-pattern-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The pattern is a literal the author wrote; the session value is "
+        "compared with `=`. A setting of `%` does not read tenant B's row.",
+        sql=_soft_delete_floor(
+            "pages",
+            "FOR ALL TO authenticated USING (slug LIKE 'p-%' AND "
+            "slug = (SELECT current_setting('app.slug', true)))",
+        ),
+    ),
+    Case(
+        name="sec028-open-insert",
+        kind="positive",
+        expect=frozenset({"SEC005", "SEC028"}),
+        note="`FOR INSERT WITH CHECK (true)` next to the tenant policy: inserts "
+        "a row stamped with tenant B's id. SEC005: a constant names no column.",
+        sql=_soft_delete_floor(
+            "pages", _TENANT_ALL, "FOR INSERT TO authenticated WITH CHECK (true)"
+        ),
+    ),
+    Case(
+        name="sec028-check-compares-with-true-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="A separate INSERT policy whose check is written `(…) = true`: the "
+        "literal is an operand and the tenant is still checked. An insert for "
+        "tenant B is refused.",
+        sql=_soft_delete_floor(
+            "pages",
+            _TENANT_ALL,
+            f"FOR INSERT TO authenticated WITH CHECK (({_TENANT_PRED}) = true)",
+        ),
+    ),
+    Case(
+        name="sec031-floor-that-is-true",
+        kind="positive",
+        expect=frozenset({"SEC005", "SEC008", "SEC031", "SEC038"}),
+        note="A `USING (true)` read policy that relies on a tenant floor, whose "
+        "`USING` was left at `true`: reads tenant B's row. SEC008 and "
+        "SEC038 fire on the permissive half, SEC005 on both.",
+        sql=_soft_delete_floor(
+            "pages",
+            _TENANT_ALL,
+            "FOR SELECT TO authenticated USING (true)",
+            "AS RESTRICTIVE FOR SELECT TO authenticated USING (true)",
+        ),
+    ),
+    Case(
+        name="sec031-floor-compares-with-true-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="A real floor written `(…) IS TRUE`. The permissive policy shares "
+        "every public row; the floor cuts that to the caller's tenant. Does "
+        "not read tenant B's row even when it is public.",
+        sql=_soft_delete_floor(
+            "pages",
+            "FOR SELECT TO authenticated USING (is_public)",
+            "FOR INSERT TO authenticated WITH CHECK "
+            f"({_TENANT_PRED})",
+            "AS RESTRICTIVE FOR ALL TO authenticated "
+            f"USING (({_TENANT_PRED}) IS TRUE)",
+        ),
+    ),
+    Case(
+        name="sec033-user-metadata-tenant",
+        kind="positive",
+        expect=frozenset({"SEC033"}),
+        note="The tenant id is read from `user_metadata`, which the user can "
+        "edit: with tenant B's id there, tenant B's row is read.",
+        sql=_soft_delete_floor(
+            "pages",
+            "FOR ALL TO authenticated USING (tenant_id = "
+            "(SELECT (auth.jwt() -> 'user_metadata' ->> 'tenant_id')::uuid))",
+        ),
+    ),
+    Case(
+        name="sec033-app-metadata-tenant-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same shape on `app_metadata`, which only the service role can "
+        "write. Tenant B's id in `user_metadata` does not read its row.",
+        sql=_soft_delete_floor(
+            "pages",
+            "FOR ALL TO authenticated USING (tenant_id = "
+            "(SELECT (auth.jwt() -> 'app_metadata' ->> 'tenant_id')::uuid))",
+        ),
+    ),
+    Case(
+        name="sec033-user-metadata-key-in-own-column-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="A `user_metadata` key inside the table's own jsonb column is row "
+        "data, not a JWT claim. Tenant B's id in the JWT's `user_metadata` "
+        "does not read its row.",
+        sql=_soft_delete_floor(
+            "pages",
+            f"FOR ALL TO authenticated USING ({_TENANT_PRED} AND "
+            "(settings -> 'user_metadata' ->> 'hidden') IS NULL)",
+        ),
+    ),
+    Case(
+        name="sec039-anon-insert",
+        kind="positive",
+        expect=frozenset({"SEC039"}),
+        note="An INSERT policy `TO anon`, as on a contact form: a client with no "
+        "JWT writes a row for any tenant.",
+        sql=_soft_delete_floor(
+            "pages", _TENANT_ALL, "FOR INSERT TO anon WITH CHECK (status = 'draft')"
+        ),
+    ),
+    Case(
+        name="sec039-anon-read-only-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`anon` may read published rows, a deliberate public page. It "
+        "writes nothing and does not read a private row.",
+        sql=_soft_delete_floor(
+            "pages", _TENANT_ALL, "FOR SELECT TO anon USING (is_public)"
+        ),
+    ),
+    Case(
+        name="sec040-check-forgets-tenant",
+        kind="positive",
+        expect=frozenset({"SEC040"}),
+        note="`WITH CHECK` validates the status and forgets the tenant: does not "
+        "read tenant B's row but inserts one stamped with tenant B's id.",
+        sql=_soft_delete_floor(
+            "pages", f"{_TENANT_ALL} WITH CHECK (status IN ('draft', 'review'))"
+        ),
+    ),
+    Case(
+        name="sec040-read-team-write-own-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="Read your team's rows, write rows you own: `WITH CHECK` binds the "
+        "user and the tenant. An insert for tenant B is refused.",
+        sql=_soft_delete_floor(
+            "pages",
+            f"{_TENANT_ALL} WITH CHECK ({_TENANT_PRED} AND user_id = (SELECT auth.uid()))",
+        ).replace("owner_role name", "user_id uuid NOT NULL, owner_role name")
+        + "\nCREATE INDEX ON public.pages (user_id);",
     ),
 ]
