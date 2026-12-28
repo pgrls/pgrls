@@ -326,6 +326,12 @@ _WRITE_CASES = {
 
 @pytest.mark.parametrize("case", _WRITE_CASES)
 def test_write_side_matches_postgres(pg_conn: psycopg.Connection, case: str) -> None:
+    # Rolled back as a whole: roles outlive the per-test schema reset.
+    with pg_conn.transaction(force_rollback=True):
+        _check_write_case(pg_conn, case)
+
+
+def _check_write_case(pg_conn: psycopg.Connection, case: str) -> None:
     policies, writes, reported = _WRITE_CASES[case]
     pg_conn.execute(
         """
