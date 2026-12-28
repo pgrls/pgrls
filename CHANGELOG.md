@@ -10,6 +10,12 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **SEC018 and SEC037 see the function when it is wrapped in a `SELECT`.**
+  `owner_role = (SELECT current_user)` and `(SELECT auth.role()) = 'admin'` were
+  not reported, though they behave like the bare form. For SEC037 the fix for
+  PERF001 writes exactly that form, so applying it hid the finding.
+
 ## [0.60.1] - 2026-12-25
 
 ### Fixed

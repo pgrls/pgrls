@@ -36,7 +36,8 @@ What SEC018 flags — and what it deliberately does not:
 * **Flagged:** a role-identity function compared (in an `A_Expr`)
   against a column of the **policy's own table** —
   `owner = current_user`, `current_user = tenant_owner`,
-  `current_user = ANY(member_roles)`. The own-table column makes it
+  `current_user = ANY(member_roles)`, and the same with the function
+  wrapped as `(SELECT current_user)`. The own-table column makes it
   a *data-matching* predicate: the policy keys row visibility off
   the role identity.
 * **Not flagged — `current_user` passed to a function.**
@@ -122,10 +123,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from pglast.ast import A_Expr, Node, SQLValueFunction, String, TypeCast
+from pglast.ast import A_Expr, Node, SQLValueFunction, String
 from pglast.enums import A_Expr_Kind, SQLValueFunctionOp
 
-from pgrls.ast_utils import extract_column_refs, own_column_ref
+from pgrls.ast_utils import extract_column_refs, own_column_ref, unwrap_operand
 from pgrls.model import Policy, Schema, Table, policy_id
 from pgrls.rules._allowlist import parse_policy_id_allowlist
 from pgrls.violations import Severity, Violation
@@ -169,13 +170,6 @@ _COMPARISON_KINDS: frozenset[Any] = frozenset({
 })
 
 
-def _unwrap_typecast(node: Any) -> Any:
-    """Strip surrounding `TypeCast` wrappers (`current_user::text`)."""
-    while isinstance(node, TypeCast):
-        node = node.arg
-    return node
-
-
 def _is_comparison(node: A_Expr) -> bool:
     """True if `node` is a scalar/array comparison operator (not `||`)."""
     if node.kind not in _COMPARISON_KINDS:
@@ -192,14 +186,14 @@ def _is_comparison(node: A_Expr) -> bool:
 def _operand_is_role_identity(side: Any) -> bool:
     """True if `side` IS a role-identity function as the DIRECT operand.
 
-    A bare `current_user` (optionally `::text`-cast) parses as a
-    `SQLValueFunction`. Requiring the role identity to be the operand
-    itself — not merely present somewhere in the side's subtree —
+    A bare `current_user` (optionally `::text`-cast, or wrapped as
+    `(SELECT current_user)`) parses as a `SQLValueFunction`. Requiring
+    the role identity to be the operand itself — not merely present somewhere in the side's subtree —
     excludes shapes where it is combined into a larger value (e.g.
     `owner || current_user`), which is not a column-keyed-off-role
     comparison.
     """
-    node = _unwrap_typecast(side)
+    node = unwrap_operand(side)
     if isinstance(node, SQLValueFunction):
         return _SVFOP_NAMES.get(node.op) in _ROLE_IDENTITY_FUNCTIONS
     return False
@@ -213,8 +207,8 @@ def _operand_is_role_identity(side: Any) -> bool:
 # into sub-selects separately, so an A_Expr *inside* a sub-select —
 # e.g. a correlated `t.owner = current_user` — is still examined on
 # its own. The role identity is matched as the DIRECT operand
-# (`_operand_is_role_identity`), so a sub-select on the other side is a
-# non-match there too.
+# (`_operand_is_role_identity`), so on that side only a sub-select that
+# is nothing but the function — `(SELECT current_user)` — matches.
 def _side_has_own_column(side: Any, table: Table) -> bool:
     return any(
         own_column_ref(ref, table) is not None

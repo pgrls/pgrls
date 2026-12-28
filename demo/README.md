@@ -85,7 +85,7 @@ numeric order).
 | 23 | Three-level partition with RLS at root | (none) | passes (multi-level ancestor walk) |
 | 24 | RLS pushed down to leaf only | SEC001 | fires on parent only; leaf clean |
 | 25 | View on top of RLS-enabled table — clean (both flags set) | (none) | passes |
-| 26 | Blog with PERMISSIVE admin override granted to PUBLIC | SEC003 | fires; uc31 demonstrates the canonical fix |
+| 26 | Blog with PERMISSIVE admin override granted to PUBLIC | SEC003 + SEC037 | fires; uc31 demonstrates the canonical fix |
 | 27 | DELETE policy without WITH CHECK | (none) | passes (SEC006 doesn't apply to DELETE) |
 | 28 | Tenant via JWT claim (`auth.jwt() ->> 'tenant_id'`, wrapped) | (none) | passes |
 | 29 | `is_public OR tenant_id = ...` mix | (none) | passes |
@@ -99,7 +99,7 @@ numeric order).
 | 37 | Two policies, one orphaned column ref | HYG001 | fires only on the offending policy |
 | 38 | Unwrapped `auth.jwt() ->> 'sub'` (JSON-text via `->>`) | PERF001 | fires |
 | 39 | Custom auth function detected via `auth_functions` override | PERF001 (config) | fires only when config adds the function |
-| 40 | Admin audit silenced by `[SEC005].allowlist` | SEC005 (config) | fires by default; allowlist clears it |
+| 40 | Admin audit silenced by `[SEC005].allowlist` | SEC005 (config) + SEC037 | fires by default; allowlist clears SEC005 |
 | 41 | `[lint].disable = ["SEC007"]` | SEC007 (config) | rule is skipped entirely |
 | 42 | Multi-schema scan via `--schemas app,tenant` | SEC001 | only fires when `tenant` is in scanned schemas |
 | 43 | SEC003 allowlist for intentional public-read policy | SEC003 (config) | fires by default; allowlist clears it |
@@ -213,8 +213,8 @@ DATABASE_URL=postgres://demo:demo@localhost:5433/demo \
 
 ## Expected lint output
 
-Around 127 violations across all three severities (`34 errors,
-52 warnings, 41 infos.`). The fixture is intentionally noisy — most
+Around 129 violations across all three severities (`34 errors,
+54 warnings, 41 infos.`). The fixture is intentionally noisy — most
 violations come from cross-fires where one bad policy trips several
 rules at once (`USING (true)` → SEC005 + SEC008 + SEC003 if PUBLIC; a
 Supabase `auth.uid() IS NULL OR ...` → SEC004 + PERF001). Each
@@ -268,7 +268,7 @@ fail_on = "error"
 
 `fail_on = "error"` blocks on the ten rules that fire at that tier
 here: SEC001/2/3/4/6/38/39/42, VIEW001 and HYG001. Bump to `warning`
-to add SEC005/8/9/10/11/14/15/31/40/41/43/44/48, HYG002, PERF001/2 and
+to add SEC005/8/9/10/11/14/15/31/37/40/41/43/44/48, HYG002, PERF001/2 and
 VIEW002/3/4; bump to `info` to add SEC007/22/30 on top.
 
 **Extract specific rules from the JSON output via `jq`:**

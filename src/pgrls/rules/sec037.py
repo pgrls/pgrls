@@ -26,8 +26,9 @@ Detection: walks policy USING / WITH CHECK ASTs for comparisons where
 one side is a `FuncCall` to `auth.role` (configurable) and the other is
 a string literal not in the configured known-role set (default `{anon,
 authenticated, service_role}`). Binary `=`, membership `IN (…)` and
-`= ANY(ARRAY[…])` are all matched; a membership list contributes each
-of its unknown literals. Fires once per *distinct* unknown literal in the policy. Two
+`= ANY(ARRAY[…])` are all matched, also with the call wrapped as
+`(SELECT auth.role())`, the form PERF001 asks for; a membership list
+contributes each of its unknown literals. Fires once per *distinct* unknown literal in the policy. Two
 comparisons in the same policy with the *same* unknown literal
 collapse to a single finding (same fix). Two comparisons with
 *different* unknown literals yield two findings (the fix for each
@@ -66,6 +67,7 @@ from pglast.ast import (
 )
 from pglast.enums import A_Expr_Kind, SQLValueFunctionOp
 
+from pgrls.ast_utils import unwrap_operand
 from pgrls.model import Schema, policy_id
 from pgrls.rules._allowlist import parse_policy_id_allowlist
 from pgrls.violations import Severity, Violation
@@ -211,12 +213,11 @@ def _is_role_call(node: Any, role_functions: set[str]) -> bool:
       `session_user`, `user`, `current_role` — Postgres parses
       these without parentheses into a separate node class.
 
-    A surrounding `TypeCast` is stripped first — `auth.role()::text =
-    'admin'` parses the role side as a TypeCast, and the literal side is
-    already unwrapped by `_is_string_const`, so unwrapping here keeps the
-    two sides symmetric (otherwise a cast role call silently escapes).
+    Casts are stripped first (`auth.role()::text`), and so is the
+    `(SELECT auth.role())` wrapper that PERF001 asks for: neither changes
+    the value compared.
     """
-    node = _unwrap_typecast(node)
+    node = unwrap_operand(node)
     if isinstance(node, SQLValueFunction):
         name = _SVFOP_NAMES.get(node.op)
         return name is not None and name in role_functions

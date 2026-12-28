@@ -243,6 +243,41 @@ def test_sec018_silent_on_own_column_eq_subquery_using_current_user() -> None:
     assert SEC018().check(schema, {}) == []
 
 
+@pytest.mark.parametrize(
+    "using",
+    [
+        "owner_role = (SELECT current_user)",
+        "(SELECT session_user) = owner_role",
+        # As pg_get_expr renders them.
+        """(owner_role = ( SELECT CURRENT_USER AS "current_user"))""",
+        "(owner_role = (( SELECT (CURRENT_USER)::text AS u))::name)",
+        "(SELECT current_user) = ANY (member_roles)",
+    ],
+)
+def test_sec018_fires_when_wrapped_in_a_select(using: str) -> None:
+    violations = SEC018().check(_wrap(_policy(using)), {})
+    assert [v.location for v in violations] == ["public.t.p"]
+
+
+@pytest.mark.parametrize(
+    "using",
+    [
+        # Reads another table: a lookup, not the role name.
+        "owner_role = (SELECT current_user FROM tenant_defaults)",
+        "owner_role = (SELECT r FROM tenant_defaults WHERE m = current_user)",
+        # Combined into a larger value, as without the SELECT.
+        "owner_role = (SELECT lower(current_user))",
+        "owner_role = (SELECT 'app_' || current_user)",
+        # Not a scalar value.
+        "owner_role = 'x' AND EXISTS (SELECT current_user)",
+        # No own column.
+        "(SELECT current_user) = 'postgres'",
+    ],
+)
+def test_sec018_silent_on_other_selects(using: str) -> None:
+    assert SEC018().check(_wrap(_policy(using)), {}) == []
+
+
 def test_sec018_silent_on_tenant_guc_with_pg_has_role_escape() -> None:
     # The real-world pattern: tenant isolation via a session GUC,
     # plus a pg_has_role admin escape. No own column is compared
