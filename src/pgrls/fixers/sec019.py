@@ -51,15 +51,11 @@ from pglast.ast import (
     A_Expr,
     BoolExpr,
     Boolean,
-    ResTarget,
-    SelectStmt,
     String,
-    SubLink,
-    TypeCast,
 )
-from pglast.enums import A_Expr_Kind, BoolExprType, SubLinkType
+from pglast.enums import A_Expr_Kind, BoolExprType
 
-from pgrls.ast_utils import is_builtin_current_setting
+from pgrls.ast_utils import is_builtin_current_setting, unwrap_operand
 from pgrls.fixers import Fix
 from pgrls.fixers._idents import alter_policy
 from pgrls.model import Schema, policy_id
@@ -99,27 +95,6 @@ def _comparison_op(node: Any) -> bool:
     )
 
 
-def _unwrap_operand(node: Any) -> Any:
-    """Strip casts and the PERF001 `(SELECT …)` InitPlan wrapper (a FROM-less,
-    single-target scalar sub-select) from a comparison operand."""
-    while True:
-        if isinstance(node, TypeCast):
-            node = node.arg
-            continue
-        if (
-            isinstance(node, SubLink)
-            and node.subLinkType == SubLinkType.EXPR_SUBLINK
-            and isinstance(node.subselect, SelectStmt)
-            and not node.subselect.fromClause
-            and not node.subselect.whereClause
-            and len(node.subselect.targetList or ()) == 1
-            and isinstance(node.subselect.targetList[0], ResTarget)
-        ):
-            node = node.subselect.targetList[0].val
-            continue
-        return node
-
-
 def _add_missing_ok(node: Any) -> tuple[Any, bool]:
     """Rewrite one-arg `current_setting` calls that sit in a PROVABLY
     row-hiding position; leave every other occurrence alone.
@@ -147,7 +122,7 @@ def _add_missing_ok(node: Any) -> tuple[Any, bool]:
 
     def rewrite_operand(operand: Any) -> None:
         nonlocal changed
-        target = _unwrap_operand(operand)
+        target = unwrap_operand(operand)
         if _is_one_arg_current_setting(target):
             target.args = (*target.args, A_Const(val=Boolean(boolval=True)))
             changed = True

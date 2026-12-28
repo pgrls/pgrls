@@ -1311,8 +1311,8 @@ Detection is structural — the rule walks the parsed policy AST
 (sub-selects included) for a comparison operator — `=`, `<>`, `!=`, `<`,
 `>`, `<=`, `>=`, including the `= ANY(...)` / `= ALL(...)` forms — whose
 one operand *is* a role-identity `SQLValueFunction` (optionally cast:
-`current_user::text` still fires) and whose other operand contains a
-column of the policy's own table (the same own-column scoping SEC005
+`current_user::text` still fires; or wrapped as `(SELECT current_user)`)
+and whose other operand contains a column of the policy's own table (the same own-column scoping SEC005
 uses). A role identity merely combined into a larger value
 (`audit_key = owner || current_user`, `owner_role = lower(current_user)`)
 or paired via `IS DISTINCT FROM` / `LIKE` / `BETWEEN` is not flagged
@@ -2761,8 +2761,8 @@ relying on default Supabase semantics.
 **Detection.** Walks policy USING / WITH CHECK ASTs for `=`
 comparisons — and the `IN (…)` / `= ANY (ARRAY[…])` membership forms
 `pg_get_expr` renders, one finding per unknown name — where one side is
-`auth.role()` (or any configured
-role-context function) and the other side is a string literal not
+`auth.role()` (or any configured role-context function), bare or wrapped
+as `(SELECT auth.role())`, and the other side is a string literal not
 in the configured known-role set. Handles the
 `'admin'::text` form that Postgres normalizes literals to when
 storing policy expressions. Multiple comparisons in the same

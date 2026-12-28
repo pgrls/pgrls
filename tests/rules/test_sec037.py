@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 
 from pgrls.ast_utils import parse_expr
+from pgrls.fixers.perf001 import PERF001Fixer
 from pgrls.model import Policy, Schema, Table
 from pgrls.rules.sec037 import SEC037
 
@@ -337,3 +338,47 @@ def test_sec037_fires_on_typecast_wrapped_role_call() -> None:
         violations = SEC037().check(_wrap(_policy(using, name="cast")), {})
         assert len(violations) == 1, using
         assert violations[0].location == "public.t.cast"
+
+
+@pytest.mark.parametrize(
+    "using",
+    [
+        "(SELECT auth.role()) = 'admin'",
+        "'admin' = (SELECT auth.role())",
+        "(SELECT auth.role()) IN ('admin', 'authenticated')",
+        # As pg_get_expr renders them.
+        "(( SELECT auth.role() AS role) = 'admin'::text)",
+        "(( SELECT auth.role() AS role) = "
+        "ANY (ARRAY['admin'::text, 'authenticated'::text]))",
+        "((( SELECT (auth.role())::character varying AS role))::text = 'admin'::text)",
+    ],
+)
+def test_fires_when_wrapped_in_a_select(using: str) -> None:
+    # The form `pgrls fix` for PERF001 writes: fixing one finding must not
+    # hide the other.
+    violations = SEC037().check(_wrap(_policy(using)), {})
+    assert len(violations) == 1
+    assert "'admin'" in violations[0].message
+
+
+@pytest.mark.parametrize(
+    "using",
+    [
+        "(SELECT auth.role()) = 'authenticated'",
+        "(SELECT auth.role()) <> 'admin'",
+        "(SELECT auth.role()) <> ALL (ARRAY['admin'::text])",
+        # Another table's value, or another function's.
+        "(SELECT r.name FROM roles r WHERE r.key = auth.role()) = 'admin'",
+        "(SELECT custom_role(auth.role())) = 'admin'",
+    ],
+)
+def test_silent_on_other_selects(using: str) -> None:
+    assert SEC037().check(_wrap(_policy(using)), {}) == []
+
+
+def test_perf001_fix_does_not_hide_the_finding() -> None:
+    schema = _wrap(_policy("auth.role() = 'authenticted'"))
+    (fix,) = PERF001Fixer().fix(schema, {})
+    rewritten = fix.sql.split("USING ", 1)[1].rstrip(";")
+    assert "SELECT auth.role()" in rewritten
+    assert len(SEC037().check(_wrap(_policy(rewritten)), {})) == 1

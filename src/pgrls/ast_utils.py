@@ -18,8 +18,8 @@ from functools import lru_cache
 from typing import Any
 
 import pglast
-from pglast.ast import A_ArrayExpr, A_Const, A_Expr, A_Indirection, A_Star, BoolExpr, Boolean, BooleanTest, CaseExpr, CoalesceExpr, CollateClause, ColumnRef, JsonIsPredicate, MinMaxExpr, RowExpr, XmlExpr, DeleteStmt, FuncCall, InsertStmt, JoinExpr, Node, NullTest, RangeFunction, RangeSubselect, RangeVar, SelectStmt, SQLValueFunction, String, SubLink, TypeCast, UpdateStmt
-from pglast.enums import A_Expr_Kind, BoolExprType, NullTestType, SetOperation, SQLValueFunctionOp
+from pglast.ast import A_ArrayExpr, A_Const, A_Expr, A_Indirection, A_Star, BoolExpr, Boolean, BooleanTest, CaseExpr, CoalesceExpr, CollateClause, ColumnRef, JsonIsPredicate, MinMaxExpr, RowExpr, XmlExpr, DeleteStmt, FuncCall, InsertStmt, JoinExpr, Node, NullTest, RangeFunction, RangeSubselect, RangeVar, ResTarget, SelectStmt, SQLValueFunction, String, SubLink, TypeCast, UpdateStmt
+from pglast.enums import A_Expr_Kind, BoolExprType, NullTestType, SetOperation, SQLValueFunctionOp, SubLinkType
 from pglast import ast as ast_nodes
 from pglast.stream import RawStream
 
@@ -583,6 +583,27 @@ def match_is_null(node: Any) -> tuple[Any, bool] | None:
         is_null = node.nulltesttype == NullTestType.IS_NULL
         return (node.arg, is_null)
     return None
+
+
+def unwrap_operand(node: Any) -> Any:
+    """Strip casts and the PERF001 `(SELECT …)` InitPlan wrapper (a FROM-less,
+    single-target scalar sub-select) from a comparison operand."""
+    while True:
+        if isinstance(node, TypeCast):
+            node = node.arg
+            continue
+        if (
+            isinstance(node, SubLink)
+            and node.subLinkType == SubLinkType.EXPR_SUBLINK
+            and isinstance(node.subselect, SelectStmt)
+            and not node.subselect.fromClause
+            and not node.subselect.whereClause
+            and len(node.subselect.targetList or ()) == 1
+            and isinstance(node.subselect.targetList[0], ResTarget)
+        ):
+            node = node.subselect.targetList[0].val
+            continue
+        return node
 
 
 def _is_literal_bool(node: Any, *, value: bool) -> bool:
