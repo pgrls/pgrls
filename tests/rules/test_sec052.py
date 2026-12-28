@@ -136,6 +136,41 @@ def test_fires_on_derived_table_exposure() -> None:
 # --- does not fire (soundness / zero-FP) -----------------------------------
 
 
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "WITH u AS (SELECT * FROM auth.users) SELECT u.id, u.email FROM u",
+        "WITH a AS (SELECT * FROM auth.users), b AS (SELECT * FROM a) "
+        "SELECT b.email FROM b",
+        # Projecting the caller's id next to every row scopes nothing.
+        "WITH u AS (SELECT auth.uid() AS me, * FROM auth.users) "
+        "SELECT * FROM u",
+    ],
+)
+def test_fires_through_a_cte(definition: str) -> None:
+    assert _check(_view(name="leak", definition=definition)) == [
+        "public.leak"
+    ]
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "WITH u AS (SELECT * FROM auth.users) "
+        "SELECT u.email FROM u WHERE u.id = auth.uid()",
+        "WITH u AS (SELECT * FROM auth.users WHERE id = auth.uid()) "
+        "SELECT u.email FROM u",
+        "WITH me AS (SELECT auth.uid() AS uid) SELECT u.email "
+        "FROM auth.users u JOIN me ON u.id = me.uid",
+        # Only filters: no auth.users column can reach the output.
+        "WITH admins AS (SELECT id FROM auth.users) SELECT d.id "
+        "FROM public.docs d WHERE d.owner_id IN (SELECT id FROM admins)",
+    ],
+)
+def test_no_fire_through_a_cte_that_is_scoped(definition: str) -> None:
+    assert _check(_view(name="ok", definition=definition)) == []
+
+
 def test_no_fire_when_security_invoker() -> None:
     # An invoker view runs as the caller, who has no SELECT on auth.users → the
     # query errors, it does not leak.

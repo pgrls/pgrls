@@ -19,7 +19,8 @@ policies but RLS is off — the policies are dormant and the table is
 wide open), `SEC033` (policy scopes by a user-modifiable JWT claim
 like `user_metadata` — the authenticated user can rewrite the value
 the policy reads), `SEC036` (policy `EXISTS (SELECT FROM auth.users
-WHERE …)` clause with no caller binding — evaluates to "is there
+WHERE …)` clause, or the same check as `count(*) > 0` or
+`'admin' IN (SELECT …)`, with no caller binding — evaluates to "is there
 any admin at all" instead of "is THIS user an admin", so every
 authenticated user passes once any matching row exists), `SEC038`
 (semantic anonymous-read leak — the Z3-backed sibling of SEC004:

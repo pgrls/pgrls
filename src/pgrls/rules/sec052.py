@@ -37,8 +37,8 @@ Detection (sound, reuses SEC036's caller-binding analysis via
   not leak), **or** a materialized view (matview data is physically captured and
   read with the reader's grant, so ``security_invoker`` is moot);
 * its body **directly** reads a sensitive table (``tables``, default
-  ``["auth.users"]``) as a FROM-clause source (top-level, through JOINs, or in a
-  derived table — the columns can reach the output), **and**
+  ``["auth.users"]``) as a FROM-clause source (top-level, through JOINs, in a
+  derived table or a CTE — the columns can reach the output), **and**
 * that read is **not** scoped to the calling user. A view filtered to the
   caller's own row — ``SELECT ... FROM auth.users WHERE id = auth.uid()`` — is a
   legitimate "my account" view and does **not** fire; only an *unfiltered* (or
@@ -58,10 +58,6 @@ Conservative by design (soundness over recall, no false positives):
   table's column grants too. The standard ``GRANT SELECT ON <view> TO anon`` is
   captured. A group-role grant a low-trust role merely *inherits* is likewise
   not expanded, mirroring SEC049.
-* A read reached through a **CTE** (``WITH u AS (SELECT * FROM auth.users)
-  SELECT * FROM u``) is not seen — the body scan inspects FROM items, not the
-  ``WITH`` list (the same conservative stance SEC036 documents). Inline the
-  reference to get the check.
 * In a **set operation** (``UNION`` etc.) the caller-binding scan is any-arm: if
   one arm reads ``auth.users`` unbound but another arm binds the caller, the view
   is treated as bound and not flagged (inherited from SEC036's existence-test
@@ -109,8 +105,7 @@ from pgrls.rules._allowlist import (
 )
 from pgrls.rules._auth_binding import (
     DEFAULT_BINDING_FUNCTIONS,
-    from_clause_targets,
-    select_binds_caller,
+    analyze_read,
 )
 from pgrls.violations import Severity, Violation
 
@@ -221,19 +216,17 @@ def _unbound_sensitive_reads(
     """Qualified names of sensitive tables read *unbound* by any of `selects`.
 
     A select reads a sensitive table unbound when the table is a FROM-clause
-    source (`from_clause_targets`: top-level, through JOINs, or in a derived
-    table) AND the select does not bind the read to the caller
-    (`select_binds_caller`). Returns the sorted, de-duplicated ``schema.table``
-    names — empty if every sensitive read is caller-scoped (or there is none).
+    source (top-level, through JOINs, in a derived table or a CTE) AND the
+    select does not bind the read to the caller — see `analyze_read`. Returns
+    the sorted, de-duplicated ``schema.table`` names — empty if every sensitive
+    read is caller-scoped (or there is none).
     """
     leaked: set[str] = set()
     for sel in selects:
-        targets = from_clause_targets(sel, sensitive)
-        if not targets:
+        read = analyze_read(sel, sensitive, binding_functions)
+        if read.binds:
             continue
-        if select_binds_caller(sel, binding_functions):
-            continue
-        for rv in targets:
+        for rv in read.targets:
             leaked.add(f"{rv.schemaname.lower()}.{rv.relname.lower()}")
     return sorted(leaked)
 
