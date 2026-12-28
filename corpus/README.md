@@ -48,6 +48,11 @@ on.
    RLS enabled **and** forced, the predicate wrapped in `(SELECT …)`, the
    filter column `NOT NULL` and indexed, a restrictive floor, granted to a
    concrete role (never `PUBLIC`).
+   Its floor checks the tenant, so it also blocks a cross-tenant leak. For a
+   policy that admits too much, start from `_soft_delete_floor`: its floor is
+   about something else, so the leak is real. `column=` adds a column with an index;
+   `floor_for=` narrows the floor to one command. Check it on a database, as for
+   a verdict case, and say in `note` what a caller gets.
 2. Perturb **one** thing:
    - **Positive** — introduce one violation; set `expect` to every rule
      that legitimately fires.
