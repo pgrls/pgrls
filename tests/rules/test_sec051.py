@@ -1,10 +1,10 @@
 """Unit tests for SEC051 — Realtime-published table with RLS disabled.
 
 SEC051 (warning) fires on a table that is a member of a Realtime publication
-(default ``supabase_realtime``) and has RLS disabled — Realtime then broadcasts
-its row changes to every subscriber without policy filtering. An RLS-enabled
-member is filtered by Realtime per-policy and is not flagged; a table in only a
-non-Realtime publication is not flagged.
+(default ``supabase_realtime``) and has RLS disabled — Realtime then sends
+its row changes to every subscriber with SELECT, without a policy check. An
+RLS-enabled member is not flagged: Realtime checks its inserts and updates. A
+table in only a non-Realtime publication is not flagged.
 """
 from __future__ import annotations
 
@@ -44,7 +44,15 @@ def test_fires_rls_off_in_realtime() -> None:
     assert v.severity == "warning"
     assert v.location == "public.messages"
     assert "supabase_realtime" in v.message
-    assert "broadcast" in v.message
+
+
+def test_message_states_what_realtime_checks() -> None:
+    # Measured with `realtime.apply_rls` (github.com/supabase/walrus): grants
+    # apply with RLS off, and a DELETE is not checked with RLS on.
+    [v] = _check(_table())
+    assert "every subscriber whose role has SELECT on the table" in v.message
+    assert "checks each INSERT and UPDATE" in v.message
+    assert "a DELETE still sends the primary key to every such subscriber" in v.message
 
 
 def test_fires_even_when_also_in_other_publications() -> None:
@@ -73,7 +81,7 @@ def test_fires_custom_publication_via_config() -> None:
 
 
 def test_silent_rls_enabled() -> None:
-    # RLS on → Realtime evaluates policies per change → filtered.
+    # RLS on → Realtime checks inserts and updates against the policies.
     assert _check(_table(rls_enabled=True)) == []
 
 

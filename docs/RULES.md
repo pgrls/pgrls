@@ -3845,35 +3845,45 @@ allowlist = ["storage.objects.public_read"]
 
 In Supabase Realtime, a table added to the `supabase_realtime` publication has
 its row changes streamed to subscribed clients over the Realtime websocket.
-Realtime's "Postgres Changes" feature applies the table's RLS policies to each
-change — evaluated as the *subscribed* role — before delivering it, but only
-when RLS is **enabled**. A published table with RLS **off** has no policy to
-apply, so every `INSERT` / `UPDATE` / `DELETE` is broadcast to every subscriber
-verbatim, regardless of tenant — a side channel that bypasses the row filtering
-the REST API would have enforced on the same table.
+Realtime's "Postgres Changes" feature checks each `INSERT` and `UPDATE` against
+the table's RLS policies, evaluated as the *subscribed* role, but only when RLS
+is **enabled**. On a published table with RLS **off** it checks no row: every
+subscriber whose role may `SELECT` the table receives the changes of every
+tenant's rows.
 
 ```sql
-CREATE TABLE public.messages (id bigint, room_id uuid, body text);  -- RLS off
-ALTER PUBLICATION supabase_realtime ADD TABLE public.messages;
--- Every connected client now receives every room's messages in real time.
+CREATE TABLE public.messages (id bigint PRIMARY KEY, room_id uuid, body text);
+GRANT SELECT ON public.messages TO authenticated;
+ALTER PUBLICATION supabase_realtime ADD TABLE public.messages;  -- RLS off
+-- Any signed-in client that subscribes now receives every room's messages.
 ```
+
+Grants still apply. A subscriber receives only the columns its role may
+`SELECT`, and an `INSERT` or `UPDATE` arrives as `Error 401: Unauthorized`,
+without the row, when the role may not read the primary key. On a table that has
+no primary key they arrive as `Error 400`. (Measured by running
+`realtime.apply_rls`, the function that decides this, from
+[supabase/walrus](https://github.com/supabase/walrus).)
 
 SEC051 fires on a table that is a member of a Realtime publication (default
 `supabase_realtime`) and has row level security disabled. Membership is resolved
 via `pg_publication_tables` at introspection time, so a `FOR ALL TABLES` or
 (PG15+) `FOR TABLES IN SCHEMA` publication is expanded, not just explicit
-`ADD TABLE` members. It is the Realtime-channel analog of
+`ADD TABLE` members. It does not look at grants, so it also fires on a table
+that no subscriber may read yet. It is the Realtime-channel analog of
 [SEC001](#rule-sec001) (RLS disabled), sharpened to name the broadcast
 consequence — much as [SEC049](#rule-sec049) sharpens the PostgREST-read case —
-and deliberately co-fires with SEC001.
+and deliberately co-fires with SEC001, or with [SEC032](#rule-sec032) when the
+table has dormant policies.
 
 It is deliberately narrow to stay low-FP:
 
-* **RLS-enabled members are not flagged.** With RLS on, Realtime checks each
-  change against the table's policies for the subscribed role, so the rows are
-  filtered (this holds whether or not `FORCE` is set, since the subscriber is
-  not the table owner). A permissive `USING (true)` policy that defeats that
-  filtering is [SEC008](#rule-sec008)'s domain, not duplicated here.
+* **RLS-enabled members are not flagged.** With RLS on, Realtime sends an
+  `INSERT` or `UPDATE` only to a subscriber whose policies admit the row
+  (whether or not `FORCE` is set, unless the subscribed role owns the table). A
+  `DELETE` is never checked: it reaches every subscriber of the table, with at
+  most the primary key of the old row. A permissive `USING (true)` policy that defeats
+  the check is [SEC008](#rule-sec008)'s domain, not duplicated here.
 * **Gated to Realtime publications.** Only the configured `publications` set
   (default `["supabase_realtime"]`) counts as broadcasting; a table in some
   other logical-replication publication is not flagged. A database with no such
@@ -3884,8 +3894,9 @@ It is deliberately narrow to stay low-FP:
   On an offline `--sql-file` source — which cannot model `CREATE PUBLICATION` —
   SEC051 is reported as **skipped** rather than silently passing.
 
-**Remediation.** Enable RLS with a row-scoping policy (Realtime then evaluates
-policies against each change), remove the table from the publication
+**Remediation.** Enable RLS with a row-scoping policy (Realtime then checks each
+`INSERT` and `UPDATE`; a `DELETE` still sends the primary key to every
+such subscriber), remove the table from the publication
 (`ALTER PUBLICATION supabase_realtime DROP TABLE …`), or allowlist a table that
 is intentionally broadcast without RLS. There is no auto-fix — the right fix
 depends on whether the broadcast is intended.

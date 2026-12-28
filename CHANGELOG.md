@@ -10,6 +10,14 @@ breaking changes — they will be called out in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **SEC051 described Supabase Realtime wrongly.** It said that with RLS off
+  every subscriber receives every change, and that with RLS on Realtime checks
+  every change. A subscriber's role also needs `SELECT`, and with RLS on a
+  `DELETE` is not checked: it sends the old row's primary key to every such
+  subscriber. The message and the docs now say so. What the rule reports is
+  unchanged.
+
 ## [0.60.1] - 2026-12-25
 
 ### Fixed
