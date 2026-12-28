@@ -1,12 +1,13 @@
 """Unit tests for SEC036.
 
 SEC036 (error) fires when a policy's USING / WITH CHECK expression
-has an `EXISTS (SELECT ... FROM auth.users WHERE ...)` clause whose
-WHERE body doesn't bind the calling user. Stays silent when the
-sub-select WHERE references any of the configured binding functions
-(`auth.uid()`, `current_user`, `current_setting(...)`, etc.), and
-silent on EXISTS clauses against tables that aren't in the
-configured target set.
+asks "does any row of auth.users match" — `EXISTS (SELECT ... FROM
+auth.users WHERE ...)`, `(SELECT count(*) ...) > 0` or `'x' IN (SELECT
+...)` — without binding the calling user. Stays silent when the
+sub-select references any of the configured binding functions
+(`auth.uid()`, `current_user`, `current_setting(...)`, etc.) where it
+constrains the read, and silent on sub-selects against tables that
+aren't in the configured target set.
 """
 from __future__ import annotations
 
@@ -474,3 +475,232 @@ def test_sec036_silent_on_having_clause_binding() -> None:
     ):
         schema = _wrap(_policy(f"({expr})", name="having_bound"))
         assert SEC036().check(schema, {}) == [], expr
+
+
+# ──────────────────────────────────────────────────────────────────────
+# CTEs, count(*) > 0 and '<constant>' IN (...)
+#
+# Each policy in the first three lists was run on PostgreSQL 16 as a
+# non-admin, with one admin in auth.users. The "leaks" ones returned every
+# row of the table, the "binds the caller" ones none, and the "per row" ones
+# at most the rows an admin owns.
+# ──────────────────────────────────────────────────────────────────────
+
+ADMIN = "raw_app_meta_data ->> 'role' = 'admin'"
+ROLE = "raw_app_meta_data ->> 'role'"
+
+
+def _fires(expr: str) -> bool:
+    return bool(SEC036().check(_wrap(_policy(f"({expr})")), {}))
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        # CTE
+        f"EXISTS (WITH u AS (SELECT * FROM auth.users) "
+        f"SELECT 1 FROM u WHERE {ADMIN})",
+        f"EXISTS (WITH u AS (SELECT * FROM auth.users WHERE {ADMIN}) "
+        f"SELECT 1 FROM u)",
+        f"EXISTS (WITH a AS (SELECT * FROM auth.users), "
+        f"b AS (SELECT * FROM a) SELECT 1 FROM b WHERE {ADMIN})",
+        f"EXISTS (SELECT 1 FROM (WITH u AS (SELECT * FROM auth.users) "
+        f"SELECT * FROM u) s WHERE {ADMIN})",
+        f"EXISTS (WITH u AS (SELECT * FROM auth.users) "
+        f"SELECT 1 FROM u WHERE {ADMIN} UNION ALL SELECT 1 FROM other_t)",
+        "EXISTS (WITH RECURSIVE r AS (SELECT id FROM auth.users "
+        "UNION SELECT r.id FROM r) SELECT 1 FROM r)",
+        # named by a nested sub-select, not by the query that defines it
+        f"EXISTS (WITH u AS (SELECT * FROM auth.users) "
+        f"SELECT 1 WHERE EXISTS (SELECT 1 FROM u WHERE {ADMIN}))",
+        # a binding in a CTE nothing names
+        f"EXISTS (WITH me AS (SELECT * FROM auth.users "
+        f"WHERE id = auth.uid()), u AS (SELECT * FROM auth.users) "
+        f"SELECT 1 FROM u WHERE {ADMIN})",
+        # the caller's id is projected, but no qual uses it
+        f"EXISTS (WITH u AS (SELECT auth.uid() AS me, * FROM auth.users) "
+        f"SELECT 1 FROM u WHERE {ADMIN})",
+        # count(...) as an existence test
+        f"(SELECT count(*) FROM auth.users WHERE {ADMIN}) > 0",
+        f"(SELECT count(*) FROM auth.users WHERE {ADMIN}) >= 1",
+        f"(SELECT count(*) FROM auth.users WHERE {ADMIN}) <> 0",
+        f"(SELECT count(*) FROM auth.users WHERE {ADMIN}) != 0",
+        f"(SELECT count(*) FROM auth.users WHERE {ADMIN}) > '0'::bigint",
+        f"(SELECT count(*)::int FROM auth.users WHERE {ADMIN}) > 0",
+        f"0 < (SELECT count(id) FROM auth.users WHERE {ADMIN})",
+        f"(SELECT count(*) > 0 FROM auth.users WHERE {ADMIN})",
+        f"(SELECT count(*) FILTER (WHERE {ADMIN}) FROM auth.users) > 0",
+        f"(WITH u AS (SELECT * FROM auth.users) "
+        f"SELECT count(*) FROM u WHERE {ADMIN}) > 0",
+        # <constant> IN / = ANY
+        f"'admin' IN (SELECT {ROLE} FROM auth.users)",
+        f"'admin'::text = ANY (SELECT {ROLE} FROM auth.users)",
+        f"'admin' IN (WITH u AS (SELECT * FROM auth.users) "
+        f"SELECT {ROLE} FROM u)",
+    ],
+)
+def test_fires_when_the_check_leaks_every_row(expr: str) -> None:
+    assert _fires(expr)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        # CTE, bound outside / inside / at the start of a chain
+        f"EXISTS (WITH u AS (SELECT * FROM auth.users) "
+        f"SELECT 1 FROM u WHERE id = auth.uid() AND {ADMIN})",
+        f"EXISTS (WITH u AS (SELECT * FROM auth.users "
+        f"WHERE id = auth.uid()) SELECT 1 FROM u WHERE {ADMIN})",
+        f"EXISTS (WITH a AS (SELECT * FROM auth.users "
+        f"WHERE id = (SELECT auth.uid())), b AS (SELECT * FROM a) "
+        f"SELECT 1 FROM b WHERE {ADMIN})",
+        f"EXISTS (WITH RECURSIVE r AS (SELECT id FROM auth.users "
+        f"WHERE id = auth.uid() AND {ADMIN} UNION SELECT r.id FROM r) "
+        f"SELECT 1 FROM r)",
+        # the caller's id carried by a column
+        f"EXISTS (WITH me AS (SELECT auth.uid() AS uid) "
+        f"SELECT 1 FROM auth.users u JOIN me ON u.id = me.uid WHERE {ADMIN})",
+        f"EXISTS (WITH me AS (SELECT auth.uid()) "
+        f"SELECT 1 FROM auth.users u, me WHERE u.id = me.uid AND {ADMIN})",
+        f"EXISTS (WITH me(x) AS (SELECT auth.uid()) "
+        f"SELECT 1 FROM auth.users u, me WHERE u.id = me.x AND {ADMIN})",
+        f"EXISTS (WITH me AS (SELECT auth.uid()) SELECT 1 "
+        f"FROM auth.users u, me m(z) WHERE u.id = m.z AND {ADMIN})",
+        f"EXISTS (WITH me AS (SELECT auth.uid() AS uid), "
+        f"n AS (SELECT * FROM me) "
+        f"SELECT 1 FROM auth.users u, n WHERE u.id = n.uid AND {ADMIN})",
+        f"EXISTS (WITH me AS (SELECT auth.uid() AS uid), "
+        f"n AS (SELECT uid AS q FROM me) "
+        f"SELECT 1 FROM auth.users u, n WHERE u.id = n.q AND {ADMIN})",
+        f"EXISTS (WITH me(uid) AS (VALUES (auth.uid())) "
+        f"SELECT 1 FROM auth.users u, me WHERE u.id = me.uid AND {ADMIN})",
+        f"EXISTS (WITH me AS (SELECT auth.uid() AS id) "
+        f"SELECT 1 FROM auth.users u JOIN me USING (id) WHERE {ADMIN})",
+        f"EXISTS (WITH me AS (SELECT auth.uid() AS id) "
+        f"SELECT 1 FROM auth.users u NATURAL JOIN me WHERE {ADMIN})",
+        f"EXISTS (WITH me AS (SELECT auth.uid() AS uid) SELECT 1 "
+        f"FROM auth.users WHERE id = (SELECT uid FROM me) AND {ADMIN})",
+        f"EXISTS (WITH me AS (SELECT auth.uid() AS uid) SELECT 1 "
+        f"FROM auth.users WHERE id IN (SELECT uid FROM me) AND {ADMIN})",
+        f"EXISTS (WITH u AS (SELECT id = auth.uid() AS is_me, * "
+        f"FROM auth.users) SELECT 1 FROM u WHERE is_me AND {ADMIN})",
+        f"EXISTS (SELECT 1 FROM auth.users u JOIN "
+        f"(SELECT auth.uid() AS uid) me ON u.id = me.uid WHERE {ADMIN})",
+        f"EXISTS (SELECT 1 FROM auth.users u "
+        f"JOIN auth.uid() me ON u.id = me WHERE {ADMIN})",
+        # count
+        f"(SELECT count(*) FROM auth.users "
+        f"WHERE id = auth.uid() AND {ADMIN}) > 0",
+        f"(SELECT count(*) > 0 FROM auth.users "
+        f"WHERE id = auth.uid() AND {ADMIN})",
+        f"(SELECT count(*) FILTER (WHERE id = auth.uid() AND {ADMIN}) "
+        f"FROM auth.users) > 0",
+        f"(SELECT count(CASE WHEN id = auth.uid() AND {ADMIN} THEN 1 END) "
+        f"FROM auth.users) > 0",
+        f"(WITH u AS (SELECT * FROM auth.users WHERE id = auth.uid()) "
+        f"SELECT count(*) FROM u WHERE {ADMIN}) > 0",
+        # IN: bound in the sub-select, on the left, or in the output
+        f"'admin' IN (SELECT {ROLE} FROM auth.users WHERE id = auth.uid())",
+        f"'admin' IN (WITH u AS (SELECT * FROM auth.users "
+        f"WHERE id = auth.uid()) SELECT {ROLE} FROM u)",
+        f"auth.uid() IN (SELECT id FROM auth.users WHERE {ADMIN})",
+        f"(SELECT auth.uid()) IN (SELECT id FROM auth.users WHERE {ADMIN})",
+        f"'admin' IN (SELECT CASE WHEN id = auth.uid() THEN {ROLE} END "
+        f"FROM auth.users)",
+        # not one of the shapes at all, and correct
+        f"(SELECT {ROLE} FROM auth.users WHERE id = auth.uid()) = 'admin'",
+    ],
+)
+def test_silent_when_the_check_binds_the_caller(expr: str) -> None:
+    assert not _fires(expr)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        f"(SELECT count(*) FROM auth.users u "
+        f"WHERE u.id = t.owner_id AND {ADMIN}) > 0",
+        # the same in hand-written SQL, where Postgres has not qualified it
+        f"(SELECT count(*) FROM auth.users u "
+        f"WHERE u.id = owner_id AND {ADMIN}) > 0",
+        f"'admin' IN (SELECT {ROLE} FROM auth.users u "
+        f"WHERE u.id = t.owner_id)",
+        f"EXISTS (WITH u AS (SELECT * FROM auth.users) "
+        f"SELECT 1 FROM u WHERE u.id = t.owner_id AND {ADMIN})",
+        # the enclosing query, not the policy's table, is the outer row
+        f"EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = auth.uid() "
+        f"AND 'admin' IN (SELECT {ROLE} FROM auth.users u "
+        f"WHERE u.id = m.user_id))",
+    ],
+)
+def test_silent_when_the_answer_differs_per_row(expr: str) -> None:
+    assert not _fires(expr)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "(SELECT count(*) FROM auth.users) < 100",  # a sign-up cap
+        f"(SELECT count(*) FROM auth.users WHERE {ADMIN}) = 0",
+        f"(SELECT count(*) FROM auth.users WHERE {ADMIN}) > 1",
+        f"(SELECT count(*) FROM public.profiles WHERE {ADMIN}) > 0",
+        # the project's own function may identify the caller
+        f"app.me() IN (SELECT id FROM auth.users WHERE {ADMIN})",
+        # an inner WITH shadows the outer one of the same name
+        "EXISTS (WITH u AS (SELECT * FROM auth.users) SELECT 1 "
+        "FROM (WITH u AS (SELECT * FROM other_t) SELECT 1 FROM u) s)",
+        # only `me` reads auth.users, and nothing names it
+        "EXISTS (WITH me AS (SELECT * FROM auth.users) "
+        "SELECT 1 FROM other_t)",
+    ],
+)
+def test_silent_on_shapes_out_of_scope(expr: str) -> None:
+    assert not _fires(expr)
+
+
+@pytest.mark.parametrize(
+    ("expr", "shape"),
+    [
+        (
+            "EXISTS (SELECT 1 FROM auth.users)",
+            "`EXISTS (SELECT ... FROM auth.users ...)`",
+        ),
+        (
+            "(SELECT count(*) FROM auth.users) > 0",
+            "`(SELECT count(...) FROM auth.users ...) > 0`",
+        ),
+        (
+            "(SELECT count(*) > 0 FROM auth.users)",
+            "`(SELECT count(...) > 0 FROM auth.users ...)`",
+        ),
+        (
+            f"'admin' IN (SELECT {ROLE} FROM auth.users)",
+            "`<constant> IN (SELECT ... FROM auth.users ...)`",
+        ),
+    ],
+)
+def test_message_names_the_shape(expr: str, shape: str) -> None:
+    [v] = SEC036().check(_wrap(_policy(f"({expr})")), {})
+    assert shape in v.message
+    # Without SELECT on it the query is an error, not a leak.
+    assert "every user who may read auth.users" in v.message
+
+
+@pytest.mark.parametrize("select_list", ["a.*", "*"])
+def test_chain_of_self_joined_ctes_is_not_exponential(
+    select_list: str,
+) -> None:
+    # Each CTE names the previous one twice; following every path would take
+    # 2**60 steps.
+    chain = ", ".join(
+        ["c0 AS (SELECT auth.uid() AS me, * FROM auth.users)"]
+        + [
+            f"c{i} AS (SELECT {select_list} FROM c{i - 1} a "
+            f"JOIN c{i - 1} b ON a.id = b.id)"
+            for i in range(1, 61)
+        ]
+    )
+    assert _fires(f"EXISTS (WITH {chain} SELECT 1 FROM c60)")
+    assert not _fires(
+        f"EXISTS (WITH {chain} SELECT 1 FROM c60 WHERE c60.id = c60.me)"
+    )

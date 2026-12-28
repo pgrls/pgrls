@@ -2524,11 +2524,11 @@ after a `GRANT SELECT ON auth.users`, which is exactly what
 not available, mirror the email into a `public.profiles` row the caller
 may read.
 
-(SEC036 inspects only `EXISTS (SELECT … FROM auth.users …)` sub-links, so
-this scalar lookup is outside its scope either way; the `id = auth.uid()`
-binding is what makes it *correct* — and the lockout-on-email-change
-hazard is now resolved in the application's email-update handler rather
-than every downstream policy.)
+(SEC036 inspects only sub-selects that ask whether any row of `auth.users`
+matches, so this scalar lookup is outside its scope either way; the
+`id = auth.uid()` binding is what makes it *correct* — and the
+lockout-on-email-change hazard is now resolved in the application's
+email-update handler rather than every downstream policy.)
 
 **Detection.** Walks policy USING / WITH CHECK ASTs for FuncCall
 nodes whose qualified name matches any of the configured email-
@@ -2614,7 +2614,7 @@ removes. Both need a human decision pgrls cannot make.
 
 <a id="rule-sec036"></a>
 
-## SEC036 — Policy EXISTS sub-select against auth.users has no caller binding
+## SEC036 — Policy sub-select against auth.users has no caller binding
 
 **Severity:** error.
 
@@ -2634,8 +2634,9 @@ CREATE POLICY admins_only ON public.documents
 
 Drop the `id = auth.uid()` clause and the policy silently degrades
 to a **system-wide** check — "is there ANY admin in the system" —
-that passes for every authenticated user as soon as a single admin
-row exists in `auth.users`:
+that passes for every authenticated user who may read `auth.users` as
+soon as a single admin row exists there (without `SELECT` on
+`auth.users`, a query on the table fails with `permission denied`):
 
 ```sql
 -- BAD: missing the caller-binding `id = auth.uid()`.
@@ -2649,20 +2650,39 @@ The SQL still parses; the test passes when an admin is present in
 the test DB; the production exploit is silent. Same hazard class as
 SEC033 (`user_metadata` bypass) and SEC004 (anonymous access via
 inverted auth check) — deterministic, single-step, available to any
-authenticated user.
+authenticated user who may read `auth.users`.
 
-**Detection.** Walks every `SubLink` node in policy USING / WITH
-CHECK ASTs whose `subLinkType` is `EXISTS_SUBLINK`. For each, the
-sub-select's `fromClause` is inspected for `RangeVar`s matching
-the configured target tables (default: `auth.users`). When a
-target matches, the sub-select's `WHERE`, `HAVING`, `JOIN … ON` and
-derived-table quals are searched for a call to a configured
-binding function — absent any such reference, the rule fires. A call
-buried inside a *nested* `EXISTS`/`ANY`/`ALL` body does not count
-(unless it is the sole target of `IN (SELECT auth.uid())` /
-`= ANY (SELECT auth.uid())`), and a target reached only through a
-`WITH` CTE is not examined at all — inline the table reference. **One finding per
-policy**, even when the policy has multiple offending sub-links.
+The same check written another way leaks the same rows, and is flagged
+too:
+
+```sql
+-- BAD: also "is there ANY admin".
+USING (EXISTS (WITH u AS (SELECT * FROM auth.users)
+               SELECT 1 FROM u WHERE raw_app_meta_data ->> 'role' = 'admin'))
+USING ((SELECT count(*) FROM auth.users
+        WHERE raw_app_meta_data ->> 'role' = 'admin') > 0)
+USING ('admin' IN (SELECT raw_app_meta_data ->> 'role' FROM auth.users))
+```
+
+**Detection.** Walks policy USING / WITH CHECK ASTs for sub-selects
+that ask "does any row match":
+
+* `EXISTS (SELECT …)`;
+* `(SELECT count(…) …) > 0`, or its equivalents: `>= 1`, `<> 0`, the
+  operands swapped, or the comparison inside the sub-select;
+* `<constant> IN (SELECT …)` / `<constant> = ANY (SELECT …)`.
+
+When one reads a configured target table (default: `auth.users`) —
+directly, through a `JOIN`, or in a derived table, a set-operation arm
+or a CTE — its `WHERE`, `HAVING` and `JOIN … ON` / `USING` conditions in
+those same places are searched for a call to a configured binding
+function, or for a column that carries one (`WITH me AS (SELECT
+auth.uid() AS uid) … JOIN me ON u.id = me.uid`). Absent any such
+reference, the rule fires. A call buried inside a *nested*
+`EXISTS`/`ANY`/`ALL` body does not count (unless it is the sole target
+of `IN (SELECT auth.uid())` / `= ANY (SELECT auth.uid())`). **One
+finding per policy**, even when the policy has multiple offending
+sub-links.
 
 **Standard fix.** Add the caller-binding clause to the sub-select's
 WHERE:
@@ -2682,7 +2702,7 @@ other user tables may use `user_id`, `sub`, etc.
 
 ```toml
 [lint.rules.SEC036]
-# `schema.table` references whose use in an EXISTS sub-select
+# `schema.table` references whose use in such a sub-select
 # triggers the user-binding check. Replaces the default
 # `["auth.users"]`. Schema-qualified — unqualified `users` would be
 # search-path-dependent and isn't covered.
@@ -2709,12 +2729,19 @@ arbitrary `BoolExpr` risks re-associating operator precedence. The
 finding message tells the operator what to add; the edit is one
 line.
 
-**Scope note.** SEC036 covers `EXISTS (SELECT … FROM <users> WHERE …)`
-specifically. The related `IN (SELECT id FROM auth.users WHERE …)` /
-`ANY (SELECT id FROM auth.users WHERE …)` shape is a *different*
-hazard — "show rows whose owner is any admin" rather than "show
-every row if any admin exists." That variant is tracked as a future
-rule; SEC036 stays silent on it.
+**Scope note.** SEC036 is about checks that give *everyone* the same
+answer. It stays silent on:
+
+* `owner_id IN (SELECT id FROM auth.users WHERE …)` — a *different*
+  hazard: "show rows whose owner is any admin" rather than "show every
+  row if any admin exists." That variant is tracked as a future rule.
+* a `count`, constant-`IN` or through-a-CTE check that refers to the
+  outer row (`WHERE u.id = docs.owner_id`), for the same reason. An
+  `EXISTS` that names the target table itself is flagged even then.
+* anything but a constant on the left of `IN`: `auth.uid() IN (SELECT id
+  FROM auth.users WHERE …)` is a correct check.
+* `count` compared to anything else, such as a `count(*) < 100` sign-up
+  cap, other aggregates (`bool_or`), `ALL`, and `ARRAY(SELECT …)`.
 
 <a id="rule-sec037"></a>
 
@@ -3937,8 +3964,8 @@ SEC052 fires when, for a view (or materialized view) in an exposed schema:
   leak), **or** a materialized view (matview rows are physically captured and
   read with the reader's grant, so `security_invoker` is moot);
 * its body **directly** reads a sensitive table (default `auth.users`) as a
-  FROM-clause source — top-level, through a JOIN, or in a derived table, so its
-  columns can reach the output;
+  FROM-clause source — top-level, through a JOIN, or in a derived table or a
+  CTE, so its columns can reach the output;
 * a low-trust role (`grantees`, default `anon` / `authenticated` / `PUBLIC`)
   holds table-level `SELECT` on the view — the API-reachability signal; a
   view `REVOKE`d from those roles, or granted only to `service_role`, is not
@@ -3961,8 +3988,6 @@ Conservative by design (soundness over recall, no false positives):
 * `auth.users` used only to *filter* (a `WHERE owner_id IN (SELECT id FROM
   auth.users …)` membership test), not as a FROM source whose columns reach the
   output, is not a PII exposure and is not flagged.
-* A read through a **CTE** (`WITH u AS (SELECT * FROM auth.users) SELECT *
-  FROM u`) is not seen — inline the table reference.
 * A view exposed **only by a column-level grant** is not seen (the gate is
   table-level `SELECT`).
 * In a set operation (`UNION` / `INTERSECT` / `EXCEPT`), an arm that binds the

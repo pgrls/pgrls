@@ -1,4 +1,4 @@
-"""SEC036 — Policy EXISTS sub-select against auth.users with no user binding.
+"""SEC036 — Policy sub-select against auth.users with no user binding.
 
 The exploit is a one-line omission. The correct shape:
 
@@ -14,23 +14,32 @@ The exploit is a one-line omission. The correct shape:
 
 — which evaluates to "is there ANY admin in the system?" rather than
 "is the CALLING user an admin." If there's any admin at all, every
-authenticated user passes. The SQL still parses, the test passes
+authenticated user who may read `auth.users` passes (without SELECT on
+it, the query fails with `permission denied`). The SQL still parses, the test passes
 when an admin is present in the test DB, the production exploit is
 silent.
 
 Severity is `error` because the bypass is deterministic and bypasses
-the policy for every authenticated user as soon as the sub-select's
+the policy for every such user as soon as the sub-select's
 condition is met for any single user-table row.
 
-Detection walks policy USING / WITH CHECK ASTs for `SubLink` nodes
-whose `subLinkType` is `EXISTS_SUBLINK`. For each, it inspects the
-sub-select's `fromClause` for `RangeVar`s matching the configured
-target tables (default: `auth.users`). If any match, the sub-select's
-own quals — its `WHERE`, its `HAVING`, its `JOIN … ON` conditions and
-any derived-table quals — are searched for a caller-binding signal: by
-default any FuncCall whose name is `auth.uid`, `auth.role`, `auth.jwt`,
-`current_user`, `session_user`, or `current_setting`. Absent any such
-reference, the rule fires.
+Detection walks policy USING / WITH CHECK ASTs for sub-selects that ask
+"does any row match":
+
+  - `EXISTS (SELECT … FROM auth.users …)`;
+  - `(SELECT count(…) FROM auth.users …) > 0`, and the spellings that mean
+    the same: `>= 1`, `<> 0`, the operands swapped, or the comparison inside
+    the sub-select;
+  - `<constant> IN (SELECT … FROM auth.users …)` / `= ANY (SELECT …)`.
+
+If the sub-select reads a target table (default: `auth.users`) — top-level,
+through a JOIN, in a derived table, a set-operation arm or a CTE — its quals
+in those same places are searched for a caller-binding signal: by default
+`auth.uid`, `auth.role`, `auth.jwt`, `current_user`, `session_user` or
+`current_setting`, or a column carrying one (`WITH me AS (SELECT auth.uid()
+AS uid) … JOIN me ON u.id = me.uid`). Absent any, the rule fires. What counts
+as a binding is defined, with the reasons, in `pgrls.rules._auth_binding`,
+which SEC052 shares.
 
 Depth matters in both directions, and both were measured. A policy bound
 only through `JOIN auth.users u ON … AND u.id = auth.uid()` — nothing in
@@ -43,41 +52,36 @@ that is *nothing but* the auth call — `id IN (SELECT auth.uid())` or
 `id = ANY (SELECT auth.uid())` — does bind the caller, because its whole
 result IS the caller's identity.
 
-The target-detection and caller-binding primitives live in
-`pgrls.rules._auth_binding` (shared with SEC052, which asks the same
-"reads auth.users without binding the caller" question of a *view body*);
-this module keeps only the EXISTS-sublink-specific glue.
+Beyond an `EXISTS` that names the table in its FROM clause, the rule abstains
+in two more cases:
 
-The `IN (SELECT ...)` / `ANY (SELECT ...)` variant against
-`auth.users` is a related but distinct hazard class (the outer
-`testexpr` already binds an outer-row column to the sub-result, so
-the failure mode is different — "show rows whose owner is any
-admin" vs "show all rows if any admin exists"). It's deferred to a
-separate rule; SEC036 only covers `EXISTS`.
+  - the caller is bound in the output column, which for `count` and `IN`
+    decides the result: `count(*) FILTER (WHERE id = auth.uid() AND …)`;
+  - the sub-select depends on the outer row (`WHERE u.id = docs.owner_id`).
+    "Is this row's owner an admin" is not one answer for everybody.
 
-Deferred limitation (deliberate, conservative under-flag): the
-target-table scan inspects the EXISTS sub-select's `fromClause` only,
-not its `withClause`. An `EXISTS (WITH u AS (SELECT * FROM auth.users)
-SELECT 1 FROM u WHERE …)` reaches `auth.users` through a CTE, so the
-sub-select's `fromClause` holds the bare CTE-name range var and the
-target is not seen — the EXISTS is not examined and SEC036 does not
-fire. Resolving it correctly means making BOTH the target scan and the
-caller-binding scan CTE-aware in lockstep (else a correctly-bound CTE
-policy would begin to false-fire); since CTEs inside policy EXISTS
-sub-queries are rare and the failure mode here is a missed flag rather
-than a false positive, the rule keeps its conservative stance rather
-than risk a new FP. Inline the table reference instead of wrapping it
-in a CTE to get the check.
+An `EXISTS` naming the table directly does fire when it depends on the outer
+row; it always has, and changing that is a separate decision.
+
+Not covered, deliberately:
+
+  - `owner_id IN (SELECT id FROM auth.users WHERE …)`: the left side is a
+    column of the row, so the failure is "show rows whose owner is any admin",
+    not "show all rows if any admin exists". Deferred to a separate rule.
+  - any other left side of `IN` that is not a constant: `auth.uid() IN (SELECT
+    id …)` is a correct check, and a project's own function may well be too.
+  - `count` compared to anything else (`count(*) < 100`, a sign-up cap), other
+    aggregates (`bool_or`), `ALL`, and `ARRAY(SELECT …)`.
 
 Configuration: `[lint.rules.SEC036]` accepts:
 
   - `target_tables` (list[str]) — `schema.table` references whose
-    use in an EXISTS sub-select triggers the user-binding check.
+    use in such a sub-select triggers the user-binding check.
     Replaces the default `["auth.users"]`. Add project-specific
     user tables (e.g. `["auth.users", "public.profiles"]`).
   - `binding_functions` (list[str]) — function names whose presence
     in the sub-select's own quals (WHERE / HAVING / JOIN-ON /
-    derived-table) counts as a caller-binding signal. Replaces the default
+    derived-table / CTE) counts as a caller-binding signal. Replaces the default
     `{auth.uid, auth.role, auth.jwt, current_user, session_user,
     current_setting}`.
   - `allowlist` (list[str]) — `schema.table.policy` IDs to exempt
@@ -93,27 +97,58 @@ operator what to add; the edit is a single line.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
-from pglast.ast import SubLink
-from pglast.enums import SubLinkType
+from pglast.ast import (
+    A_Const,
+    A_Expr,
+    ColumnRef,
+    FuncCall,
+    Integer,
+    Node,
+    SelectStmt,
+    SQLValueFunction,
+    String,
+    SubLink,
+    TypeCast,
+)
+from pglast.enums import A_Expr_Kind, SubLinkType
 
+from pgrls.ast_utils import func_name_parts
 from pgrls.model import Schema, policy_id
 from pgrls.rules._allowlist import parse_policy_id_allowlist
 from pgrls.rules._auth_binding import (
     DEFAULT_BINDING_FUNCTIONS as _DEFAULT_BINDING_FUNCTIONS,
 )
 from pgrls.rules._auth_binding import (
-    from_clause_targets as _from_clause_targets,
-)
-from pgrls.rules._auth_binding import (
-    select_binds_caller as _select_binds_caller,
+    AuthRead,
+    Ctes,
+    ReadAnalyzer,
+    children,
+    depends_on_outer_row,
 )
 from pgrls.violations import Severity, Violation
 
 
 _DEFAULT_TARGET_TABLES: frozenset[tuple[str, str]] = frozenset({
     ("auth", "users"),
+})
+
+
+# Columns of Supabase's auth.users that a policy's own table may also have. An
+# unqualified one inside a sub-select over auth.users is auth.users' column.
+_AUTH_USERS_COLUMNS: frozenset[str] = frozenset({
+    "id",
+    "aud",
+    "role",
+    "email",
+    "phone",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+    "is_anonymous",
 })
 
 
@@ -156,126 +191,206 @@ def _parse_binding_functions(options: dict[str, Any]) -> set[str]:
     return set(raw)
 
 
-def _exists_sublinks_against_target(
-    node: Any, target_tables: set[tuple[str, str]]
-) -> list[SubLink]:
-    """Find every EXISTS_SUBLINK whose sub-select reads a target table.
+# `count(…) <op> <n>` that holds exactly when at least one row was counted.
+_EXISTENCE_TESTS = frozenset({(">", 0), (">=", 1), ("<>", 0)})
+_SWAPPED = {"<": ">", "<=": ">=", "<>": "<>"}
 
-    Walk depth-first; collect — don't short-circuit — so a policy
-    with two offending EXISTS clauses surfaces both. (One finding
-    per policy below; we still want the walk to be exhaustive in
-    case a future variant wants per-sub-link reporting.)
 
-    The target table is matched whether it appears as a top-level FROM
-    item or through a JOIN (`FROM a JOIN auth.users …`) — see
-    `from_clause_targets`.
+def _strip_casts(node: Any) -> Any:
+    while isinstance(node, TypeCast):
+        node = node.arg
+    return node
+
+
+def _int_value(node: Any) -> int | None:
+    """An integer literal, also as Postgres deparses a cast one: `'0'::bigint`."""
+    node = _strip_casts(node)
+    if not isinstance(node, A_Const):
+        return None
+    if isinstance(node.val, Integer):
+        return int(node.val.ival)
+    if isinstance(node.val, String) and node.val.sval.isdecimal():
+        return int(node.val.sval)
+    return None
+
+
+def _existence_tested(node: Any) -> Any:
+    """`X` when `node` is `X > 0` or an equivalent, else None."""
+    if not isinstance(node, A_Expr) or node.kind != A_Expr_Kind.AEXPR_OP:
+        return None
+    op = node.name[-1].sval
+    if (op, _int_value(node.rexpr)) in _EXISTENCE_TESTS:
+        return _strip_casts(node.lexpr)
+    if (_SWAPPED.get(op), _int_value(node.lexpr)) in _EXISTENCE_TESTS:
+        return _strip_casts(node.rexpr)
+    return None
+
+
+def _is_count(node: Any) -> bool:
+    return (
+        isinstance(node, FuncCall)
+        and func_name_parts(node)[0] in ("count", "pg_catalog.count")
+        and node.over is None
+    )
+
+
+def _sole_output(node: Any) -> Any:
+    """The one output expression of a scalar sub-select, else None."""
+    if (
+        isinstance(node, SubLink)
+        and node.subLinkType == SubLinkType.EXPR_SUBLINK
+        and isinstance(node.subselect, SelectStmt)
+        and len(node.subselect.targetList or ()) == 1
+    ):
+        return node.subselect.targetList[0].val
+    return None
+
+
+def _is_constant(node: Any) -> bool:
+    """True if nothing in `node` can vary by row or by caller."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ColumnRef, FuncCall, SQLValueFunction, SubLink)):
+            return False
+        stack.extend(children(n))
+    return True
+
+
+@dataclass(frozen=True)
+class _AnyRowCheck:
+    """A sub-select asking "does any row match"."""
+
+    # How the finding message shows it.
+    shape: str
+    is_exists: bool
+    select: SelectStmt
+    read: AuthRead
+
+    def is_unbound(self, outer_columns: set[str]) -> bool:
+        """True if it reads a target table and gives everyone one answer."""
+        if not self.read.targets or self.read.binds:
+            return False
+        if self.is_exists and self.read.direct:
+            return True
+        # EXISTS ignores its output columns; count and IN are decided by them.
+        if self.read.projects_caller and not self.is_exists:
+            return False
+        return not depends_on_outer_row(self.select, outer_columns)
+
+
+def _match_shape(node: Any) -> tuple[str, bool, SelectStmt] | None:
+    """`_AnyRowCheck`'s first three fields if `node` is one, else None."""
+    if isinstance(node, SubLink) and isinstance(node.subselect, SelectStmt):
+        if node.subLinkType == SubLinkType.EXISTS_SUBLINK:
+            return "EXISTS (SELECT ... FROM {} ...)", True, node.subselect
+        if node.subLinkType == SubLinkType.ANY_SUBLINK:
+            if _is_constant(node.testexpr):
+                shape = "<constant> IN (SELECT ... FROM {} ...)"
+                return shape, False, node.subselect
+        elif _is_count(_existence_tested(_sole_output(node))):
+            shape = "(SELECT count(...) > 0 FROM {} ...)"
+            return shape, False, node.subselect
+        return None
+    counted = _existence_tested(node)
+    if _is_count(_strip_casts(_sole_output(counted))):
+        return "(SELECT count(...) FROM {} ...) > 0", False, counted.subselect
+    return None
+
+
+def _any_row_checks(
+    tree: Any, analyzer: ReadAnalyzer
+) -> Iterator[_AnyRowCheck]:
+    """Every "does any row match" sub-select in `tree`, nested ones included.
+
+    The walk carries the CTEs in scope, because a nested sub-select may name
+    one that an enclosing query defines.
     """
-    out: list[SubLink] = []
 
-    def walk(n: Any) -> None:
-        if n is None:
-            return
+    def walk(n: Any, ctes: Ctes) -> Iterator[_AnyRowCheck]:
         if isinstance(n, (list, tuple)):
             for item in n:
-                walk(item)
-            return
-        if isinstance(n, SubLink) and n.subLinkType == SubLinkType.EXISTS_SUBLINK:
-            if _from_clause_targets(n.subselect, target_tables):
-                out.append(n)
-        # Walk into Node fields regardless — nested SubLinks happen.
-        try:
-            field_names = list(n)
-        except TypeError:
-            return
-        for field_name in field_names:
-            walk(getattr(n, field_name, None))
+                yield from walk(item, ctes)
+        elif isinstance(n, Node):
+            found = _match_shape(n)
+            if found is not None:
+                yield _AnyRowCheck(*found, analyzer.analyze(found[2], ctes))
+            if isinstance(n, SelectStmt):
+                ctes = analyzer.with_ctes(n, ctes)
+            for name in n:
+                yield from walk(getattr(n, name, None), ctes)
 
-    walk(node)
-    return out
+    yield from walk(tree, {})
 
 
 class SEC036:
     id: str = "SEC036"
     severity: Severity = "error"
-    title: str = (
-        "Policy EXISTS sub-select against auth.users has no caller binding"
-    )
+    title: str = "Policy sub-select against auth.users has no caller binding"
 
     def check(
         self, schema: Schema, options: dict[str, Any]
     ) -> list[Violation]:
         target_tables = _parse_target_tables(options)
-        binding_functions = _parse_binding_functions(options)
+        analyzer = ReadAnalyzer(
+            target_tables, _parse_binding_functions(options)
+        )
         allowlist = parse_policy_id_allowlist("SEC036", options)
+        target_columns = {
+            column
+            for t in schema.tables
+            if (t.schema.lower(), t.name.lower()) in target_tables
+            for column in t.columns
+        }
+        if ("auth", "users") in target_tables:
+            # Rarely among the scanned schemas, so not in `schema.tables`.
+            target_columns |= _AUTH_USERS_COLUMNS
 
         out: list[Violation] = []
         for table in schema.tables:
+            # In hand-written SQL a bare name inside a sub-select may be a
+            # column of the policy's table — unless a target table has it.
+            outer_columns = set(table.columns) - target_columns
             for policy in table.policies:
                 pid = policy_id(table, policy)
                 if pid in allowlist:
                     continue
-                trees = [
-                    t
-                    for t in (policy.using_ast, policy.with_check_ast)
-                    if t is not None
-                ]
-                # Aggregate sub-links across both clauses; emit at
-                # most one finding per policy. The message names the
-                # FIRST offending sub-link (every additional one in
-                # the same policy points at the same fix — adding the
-                # caller binding).
-                fired = False
-                for tree in trees:
-                    if fired:
-                        break
-                    sublinks = _exists_sublinks_against_target(
-                        tree, target_tables
+                trees = (policy.using_ast, policy.with_check_ast)
+                # One finding per policy, naming the first offender: every
+                # further one needs the same fix.
+                check = next(
+                    (
+                        c
+                        for c in _any_row_checks(trees, analyzer)
+                        if c.is_unbound(outer_columns)
+                    ),
+                    None,
+                )
+                if check is None:
+                    continue
+                rv = check.read.targets[0]
+                target = f"{rv.schemaname}.{rv.relname}"
+                out.append(
+                    Violation(
+                        rule_id="SEC036",
+                        severity="error",
+                        title=self.title,
+                        message=(
+                            f"Policy {policy.name!r} on "
+                            f"{table.qualified_name} checks "
+                            f"`{check.shape.format(target)}` without "
+                            "binding the calling user — no reference to "
+                            "auth.uid() / current_user / "
+                            "current_setting('request.jwt....', ...) etc. "
+                            "As written it asks 'does any row in "
+                            f"{target} match these criteria', not 'does THIS "
+                            "user match' — so the policy passes for every "
+                            f"user who may read {target} as soon as a single "
+                            "matching row exists there. Add `id = auth.uid()` "
+                            "(or your project's caller-binding predicate) to "
+                            "the sub-select's WHERE clause."
+                        ),
+                        location=pid,
                     )
-                    for sublink in sublinks:
-                        if _select_binds_caller(
-                            sublink.subselect, binding_functions
-                        ):
-                            continue
-                        # Identify which target table the offending
-                        # sub-link reads — useful in the finding
-                        # message when target_tables has more than
-                        # one entry. Matches through a JOIN too.
-                        target = "auth.users"
-                        matched = _from_clause_targets(
-                            sublink.subselect, target_tables
-                        )
-                        if matched:
-                            rv = matched[0]
-                            target = f"{rv.schemaname}.{rv.relname}"
-                        out.append(
-                            Violation(
-                                rule_id="SEC036",
-                                severity="error",
-                                title=self.title,
-                                message=(
-                                    f"Policy {policy.name!r} on "
-                                    f"{table.qualified_name} has an "
-                                    f"`EXISTS (SELECT ... FROM "
-                                    f"{target} WHERE ...)` clause whose "
-                                    "WHERE body doesn't bind the "
-                                    "calling user — no reference to "
-                                    "auth.uid() / current_user / "
-                                    "current_setting('request.jwt....', "
-                                    "...) etc. As written the clause "
-                                    "asks 'does any row in "
-                                    f"{target} match these criteria', "
-                                    "not 'does THIS user match' — so "
-                                    "the policy passes for every "
-                                    "authenticated user as soon as a "
-                                    "single matching row exists in "
-                                    f"{target}. Add `id = auth.uid()` "
-                                    "(or your project's caller-binding "
-                                    "predicate) to the sub-select's "
-                                    "WHERE clause."
-                                ),
-                                location=pid,
-                            )
-                        )
-                        fired = True
-                        break
+                )
         return out
