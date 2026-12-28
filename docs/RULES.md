@@ -2634,8 +2634,9 @@ CREATE POLICY admins_only ON public.documents
 
 Drop the `id = auth.uid()` clause and the policy silently degrades
 to a **system-wide** check — "is there ANY admin in the system" —
-that passes for every authenticated user as soon as a single admin
-row exists in `auth.users`:
+that passes for every authenticated user who may read `auth.users` as
+soon as a single admin row exists there (without `SELECT` on
+`auth.users`, a query on the table fails with `permission denied`):
 
 ```sql
 -- BAD: missing the caller-binding `id = auth.uid()`.
@@ -2649,7 +2650,7 @@ The SQL still parses; the test passes when an admin is present in
 the test DB; the production exploit is silent. Same hazard class as
 SEC033 (`user_metadata` bypass) and SEC004 (anonymous access via
 inverted auth check) — deterministic, single-step, available to any
-authenticated user.
+authenticated user who may read `auth.users`.
 
 The same check written another way leaks the same rows, and is flagged
 too:

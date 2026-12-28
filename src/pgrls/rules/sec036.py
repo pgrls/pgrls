@@ -14,12 +14,13 @@ The exploit is a one-line omission. The correct shape:
 
 — which evaluates to "is there ANY admin in the system?" rather than
 "is the CALLING user an admin." If there's any admin at all, every
-authenticated user passes. The SQL still parses, the test passes
+authenticated user who may read `auth.users` passes (without SELECT on
+it, the query fails with `permission denied`). The SQL still parses, the test passes
 when an admin is present in the test DB, the production exploit is
 silent.
 
 Severity is `error` because the bypass is deterministic and bypasses
-the policy for every authenticated user as soon as the sub-select's
+the policy for every such user as soon as the sub-select's
 condition is met for any single user-table row.
 
 Detection walks policy USING / WITH CHECK ASTs for sub-selects that ask
@@ -384,8 +385,8 @@ class SEC036:
                             "As written it asks 'does any row in "
                             f"{target} match these criteria', not 'does THIS "
                             "user match' — so the policy passes for every "
-                            "authenticated user as soon as a single matching "
-                            f"row exists in {target}. Add `id = auth.uid()` "
+                            f"user who may read {target} as soon as a single "
+                            "matching row exists there. Add `id = auth.uid()` "
                             "(or your project's caller-binding predicate) to "
                             "the sub-select's WHERE clause."
                         ),

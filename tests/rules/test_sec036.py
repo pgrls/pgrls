@@ -682,6 +682,8 @@ def test_silent_on_shapes_out_of_scope(expr: str) -> None:
 def test_message_names_the_shape(expr: str, shape: str) -> None:
     [v] = SEC036().check(_wrap(_policy(f"({expr})")), {})
     assert shape in v.message
+    # Without SELECT on it the query is an error, not a leak.
+    assert "every user who may read auth.users" in v.message
 
 
 @pytest.mark.parametrize("select_list", ["a.*", "*"])

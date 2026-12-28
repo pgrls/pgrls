@@ -14,8 +14,9 @@ breaking changes — they will be called out in this file.
 - **SEC036 finds the "is there any admin at all" check written other ways.**
   It only looked at `EXISTS (SELECT … FROM auth.users …)`. The same check
   through a CTE, as `(SELECT count(*) FROM auth.users WHERE …) > 0` or as
-  `'admin' IN (SELECT … FROM auth.users)` lets every signed-in user through
-  just the same, and is now flagged. A policy that passed before can fail
+  `'admin' IN (SELECT … FROM auth.users)` lets every signed-in user who
+  may read `auth.users` through just the same, and is now flagged. The message
+  names that condition. A policy that passed before can fail
   after upgrading.
 - SEC036 and SEC052 no longer flag a read that is bound to the caller through a
   column: `WITH me AS (SELECT auth.uid() AS uid) … JOIN me ON u.id = me.uid`,
