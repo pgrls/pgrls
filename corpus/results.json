@@ -1,10 +1,10 @@
 {
   "pgrls_version": "0.60.1",
   "totals": {
-    "cases": 102,
-    "positive": 52,
-    "negative": 50,
-    "tp": 68,
+    "cases": 130,
+    "positive": 68,
+    "negative": 62,
+    "tp": 94,
     "fp": 0,
     "fn": 0,
     "precision": 1.0,
@@ -1061,6 +1061,314 @@
     },
     {
       "name": "view004-view-calls-invoker-function-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec016-bypassrls-role",
+      "kind": "positive",
+      "expect": [
+        "SEC016"
+      ],
+      "fired": [
+        "SEC016"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec016-read-all-data-role-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec023-policy-for-bypassrls-role",
+      "kind": "positive",
+      "expect": [
+        "SEC016",
+        "SEC023"
+      ],
+      "fired": [
+        "SEC016",
+        "SEC023"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec023-role-without-the-attribute-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec029-member-of-bypassrls-role",
+      "kind": "positive",
+      "expect": [
+        "SEC016",
+        "SEC029"
+      ],
+      "fired": [
+        "SEC016",
+        "SEC029"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec029-membership-the-other-way",
+      "kind": "positive",
+      "expect": [
+        "SEC016"
+      ],
+      "fired": [
+        "SEC016"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec041-partition-granted-directly",
+      "kind": "positive",
+      "expect": [
+        "SEC041",
+        "SEC049"
+      ],
+      "fired": [
+        "SEC041",
+        "SEC049"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec041-partition-not-granted-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec043-inheriting-child-without-rls",
+      "kind": "positive",
+      "expect": [
+        "SEC001",
+        "SEC043",
+        "SEC049"
+      ],
+      "fired": [
+        "SEC001",
+        "SEC043",
+        "SEC049"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec043-child-with-its-own-policies-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec044-future-tables-granted-to-public",
+      "kind": "positive",
+      "expect": [
+        "SEC044"
+      ],
+      "fired": [
+        "SEC044"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec044-future-sequences-granted-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec045-email-column-granted-to-anon",
+      "kind": "positive",
+      "expect": [
+        "SEC045"
+      ],
+      "fired": [
+        "SEC045"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec045-emailed-at-column-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec047-anon-writes-foreign-key",
+      "kind": "positive",
+      "expect": [
+        "SEC039",
+        "SEC047"
+      ],
+      "fired": [
+        "SEC039",
+        "SEC047"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec047-same-column-without-foreign-key",
+      "kind": "positive",
+      "expect": [
+        "SEC039"
+      ],
+      "fired": [
+        "SEC039"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec048-member-of-table-owner",
+      "kind": "positive",
+      "expect": [
+        "SEC002",
+        "SEC048"
+      ],
+      "fired": [
+        "SEC002",
+        "SEC048"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec048-owner-bound-by-force-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec050-policy-without-bucket",
+      "kind": "positive",
+      "expect": [
+        "SEC050"
+      ],
+      "fired": [
+        "SEC050"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec050-bucket-in-restrictive-policy-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec051-published-table-without-rls",
+      "kind": "positive",
+      "expect": [
+        "SEC032",
+        "SEC049",
+        "SEC051"
+      ],
+      "fired": [
+        "SEC032",
+        "SEC049",
+        "SEC051"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec051-published-table-with-rls-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec052-view-over-auth-users",
+      "kind": "positive",
+      "expect": [
+        "SEC052"
+      ],
+      "fired": [
+        "SEC052"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec052-view-of-own-account-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec053-foreign-table-granted-to-anon",
+      "kind": "positive",
+      "expect": [
+        "SEC053"
+      ],
+      "fired": [
+        "SEC053"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec053-foreign-table-for-backend-safe",
+      "kind": "negative",
+      "expect": [],
+      "fired": [],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec054-matview-granted-to-anon",
+      "kind": "positive",
+      "expect": [
+        "SEC054",
+        "VIEW003"
+      ],
+      "fired": [
+        "SEC054",
+        "VIEW003"
+      ],
+      "false_positives": [],
+      "false_negatives": []
+    },
+    {
+      "name": "sec054-invoker-view-granted-to-anon-safe",
       "kind": "negative",
       "expect": [],
       "fired": [],

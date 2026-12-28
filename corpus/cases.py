@@ -38,6 +38,7 @@ class Case:
     sql: str
     note: str
     known_fp: frozenset[str] = field(default=frozenset())
+    schemas: tuple[str, ...] = ("public",)
 
 
 # Wrapped, index-friendly session predicates. The `(SELECT …)` wrapper is
@@ -85,7 +86,11 @@ def _clean_owner(table: str, *, pred: str = _OWNER_PRED, floor: bool = True) -> 
 
 
 def _soft_delete_floor(
-    table: str, *policies: str, column: str = "", floor_for: str = "ALL"
+    table: str,
+    *policies: str,
+    column: str = "",
+    floor_for: str = "ALL",
+    partition_by: str = "",
 ) -> str:
     """A tenant table with the given policies and a restrictive floor that is
     not about tenants (`deleted_at IS NULL`).
@@ -101,7 +106,8 @@ def _soft_delete_floor(
         "owner_role name NOT NULL DEFAULT 'nobody', "
         "slug text NOT NULL DEFAULT '', status text NOT NULL DEFAULT 'draft', "
         "is_public bool NOT NULL DEFAULT false, settings jsonb, deleted_at timestamptz"
-        f"{', ' + column if column else ''});",
+        f"{', ' + column if column else ''})"
+        f"{' PARTITION BY ' + partition_by if partition_by else ''};",
         f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;",
         f"ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;",
         *(
@@ -160,6 +166,52 @@ END $$;
 _STRICT_ALL = (
     "FOR ALL TO authenticated USING (tenant_id = (SELECT public.require_tenant()))"
 )
+
+
+# Roles outlive the per-case schema reset, so the harness drops these two.
+_BYPASS = "CREATE ROLE case_bypass NOLOGIN BYPASSRLS;\n"
+_WORKER = "CREATE ROLE case_worker NOLOGIN;\n"
+_OWNED = (
+    _WORKER
+    + _soft_delete_floor("pages", _TENANT_ALL)
+    + """
+GRANT USAGE ON SCHEMA public TO app_owner;
+ALTER TABLE public.pages OWNER TO app_owner;
+GRANT app_owner TO case_worker;
+"""
+)
+_PARTITION = (
+    "CREATE TABLE public.pages_0 PARTITION OF public.pages "
+    "FOR VALUES WITH (MODULUS 1, REMAINDER 0);\n"
+)
+_REPORT_INSERT = "FOR INSERT TO anon WITH CHECK (status = 'new')"
+
+
+def _storage_objects(floor: str) -> str:
+    """Supabase's `storage.objects`, cut down. Any signed-in user may read the
+    files under `shared/`."""
+    return f"""
+CREATE SCHEMA storage;
+CREATE TABLE storage.objects (id uuid PRIMARY KEY, bucket_id text NOT NULL, name text NOT NULL);
+CREATE INDEX ON storage.objects (bucket_id);
+CREATE INDEX ON storage.objects (name);
+ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.objects FORCE ROW LEVEL SECURITY;
+CREATE POLICY shared_files ON storage.objects FOR ALL TO authenticated
+    USING (name LIKE 'shared/%');
+CREATE POLICY floor ON storage.objects AS RESTRICTIVE FOR ALL TO authenticated
+    USING ({floor});
+"""
+
+
+def _foreign_customers(grantee: str) -> str:
+    return f"""
+CREATE EXTENSION IF NOT EXISTS file_fdw;
+CREATE SERVER case_files FOREIGN DATA WRAPPER file_fdw;
+CREATE FOREIGN TABLE public.customers (name text) SERVER case_files
+    OPTIONS (program 'echo ada');
+GRANT SELECT ON public.customers TO {grantee};
+"""
 
 
 CASES: list[Case] = [
@@ -1461,5 +1513,309 @@ GRANT SELECT ON public.pages TO app_owner;
         sql=_soft_delete_floor("pages", _TENANT_ALL)
         + _all_slugs("SECURITY INVOKER")
         + _FN_VIEW,
+    ),
+    # ---- roles, grants, inheritance and platform schemas ----
+    #
+    # One positive and one near-miss each, measured as above, but with only the
+    # grants that the case or its note names.
+    Case(
+        name="sec016-bypassrls-role",
+        kind="positive",
+        expect=frozenset({"SEC016"}),
+        note="With SELECT on the table, the role reads every tenant's row even "
+        "though the table forces RLS.",
+        sql=_BYPASS
+        + _soft_delete_floor("pages", _TENANT_ALL)
+        + "GRANT SELECT ON public.pages TO case_bypass;",
+    ),
+    Case(
+        name="sec016-read-all-data-role-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`pg_read_all_data` sounds like a bypass, but it only stands in for "
+        "the grants. No policy names the role, so it reads no row.",
+        sql=_WORKER
+        + _soft_delete_floor("pages", _TENANT_ALL)
+        + "GRANT pg_read_all_data TO case_worker;",
+    ),
+    Case(
+        name="sec023-policy-for-bypassrls-role",
+        kind="positive",
+        expect=frozenset({"SEC016", "SEC023"}),
+        note="The policy limits the role to one tenant, but the role skips every "
+        "policy: with tenant A set, it reads tenant B's row. SEC016 reports the "
+        "role.",
+        sql=_BYPASS
+        + _soft_delete_floor("pages", f"FOR ALL TO case_bypass USING ({_TENANT_PRED})")
+        + "GRANT SELECT ON public.pages TO case_bypass;",
+    ),
+    Case(
+        name="sec023-role-without-the-attribute-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same policy after the role lost the attribute. With tenant A "
+        "set, it does not read tenant B's row.",
+        sql=_BYPASS
+        + _soft_delete_floor("pages", f"FOR ALL TO case_bypass USING ({_TENANT_PRED})")
+        + "GRANT SELECT ON public.pages TO case_bypass;\n"
+        "ALTER ROLE case_bypass NOBYPASSRLS;",
+    ),
+    Case(
+        name="sec029-member-of-bypassrls-role",
+        kind="positive",
+        expect=frozenset({"SEC016", "SEC029"}),
+        note="A session of `case_worker` reads no row; after "
+        "`SET ROLE case_bypass` it reads every tenant's. SEC016 reports "
+        "`case_bypass`.",
+        sql=_BYPASS
+        + _WORKER
+        + _soft_delete_floor("pages", _TENANT_ALL)
+        + "GRANT SELECT ON public.pages TO case_bypass, case_worker;\n"
+        "GRANT case_bypass TO case_worker;",
+    ),
+    Case(
+        name="sec029-membership-the-other-way",
+        kind="positive",
+        expect=frozenset({"SEC016"}),
+        note="Near-miss for SEC029: here `case_bypass` is the member, and "
+        "`case_worker` may not `SET ROLE` to it.",
+        sql=_BYPASS
+        + _WORKER
+        + _soft_delete_floor("pages", _TENANT_ALL)
+        + "GRANT SELECT ON public.pages TO case_bypass, case_worker;\n"
+        "GRANT case_worker TO case_bypass;",
+    ),
+    Case(
+        name="sec041-partition-granted-directly",
+        kind="positive",
+        expect=frozenset({"SEC041", "SEC049"}),
+        note="RLS on the parent does not cover its partition: tenant A reads "
+        "tenant B's row by naming `pages_0`, though not through `pages`. SEC049 "
+        "reports that an API would serve `pages_0` unfiltered.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL, partition_by="HASH (id)")
+        + _PARTITION
+        + "GRANT SELECT ON public.pages, public.pages_0 TO authenticated;",
+    ),
+    Case(
+        name="sec041-partition-not-granted-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="Only the parent is granted, and a partition does not inherit that: "
+        "naming `pages_0` is a permission error.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL, partition_by="HASH (id)")
+        + _PARTITION
+        + "GRANT SELECT ON public.pages TO authenticated;",
+    ),
+    Case(
+        name="sec043-inheriting-child-without-rls",
+        kind="positive",
+        expect=frozenset({"SEC001", "SEC043", "SEC049"}),
+        note="The same with `INHERITS`: tenant A reads tenant B's row in "
+        "`pages_old`, though not through `pages`. SEC001 reports the missing "
+        "RLS, SEC049 the grant on such a table.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "CREATE TABLE public.pages_old () INHERITS (public.pages);\n"
+        "GRANT SELECT ON public.pages, public.pages_old TO authenticated;",
+    ),
+    Case(
+        name="sec043-child-with-its-own-policies-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The child has the same policies as its parent. Neither table gives "
+        "tenant A tenant B's row.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + _soft_delete_floor("pages_old", _TENANT_ALL)
+        + "ALTER TABLE public.pages_old INHERIT public.pages;\n"
+        "GRANT SELECT ON public.pages, public.pages_old TO authenticated;",
+    ),
+    Case(
+        name="sec044-future-tables-granted-to-public",
+        kind="positive",
+        expect=frozenset({"SEC044"}),
+        note="A table created later without RLS is readable by `anon`, with no "
+        "GRANT of its own.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO PUBLIC;",
+    ),
+    Case(
+        name="sec044-future-sequences-granted-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The default covers sequences, not tables: reading the later table "
+        "is a permission error for `anon`.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON SEQUENCES TO PUBLIC;",
+    ),
+    Case(
+        name="sec045-email-column-granted-to-anon",
+        kind="positive",
+        expect=frozenset({"SEC045"}),
+        note="Public pages are meant to be read without signing in, but the grant "
+        "includes the author's email: `anon` reads it.",
+        sql=_soft_delete_floor(
+            "pages",
+            _TENANT_ALL,
+            "FOR SELECT TO anon USING (is_public)",
+            column="email text",
+        )
+        + "GRANT SELECT (slug, email) ON public.pages TO anon;",
+    ),
+    Case(
+        name="sec045-emailed-at-column-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="`emailed_at` only looks like an email column: it holds a time. The "
+        "other columns are a permission error for `anon`.",
+        sql=_soft_delete_floor(
+            "pages",
+            _TENANT_ALL,
+            "FOR SELECT TO anon USING (is_public)",
+            column="emailed_at timestamptz",
+        )
+        + "GRANT SELECT (slug, emailed_at) ON public.pages TO anon;",
+    ),
+    Case(
+        name="sec047-anon-writes-foreign-key",
+        kind="positive",
+        expect=frozenset({"SEC039", "SEC047"}),
+        note="`anon` sees no page, but may file a report about one. A report on an "
+        "existing page is accepted, one on an unknown id is a foreign-key "
+        "error, so `anon` learns which ids exist. SEC039 reports the anonymous "
+        "write.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + _soft_delete_floor(
+            "reports",
+            _REPORT_INSERT,
+            column="page_id uuid REFERENCES public.pages (id)",
+        )
+        + "GRANT INSERT ON public.reports TO anon;",
+    ),
+    Case(
+        name="sec047-same-column-without-foreign-key",
+        kind="positive",
+        expect=frozenset({"SEC039"}),
+        note="Near-miss for SEC047: without the foreign key both reports are "
+        "accepted, and `anon` learns nothing.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + _soft_delete_floor("reports", _REPORT_INSERT, column="page_id uuid")
+        + "GRANT INSERT ON public.reports TO anon;",
+    ),
+    Case(
+        name="sec048-member-of-table-owner",
+        kind="positive",
+        expect=frozenset({"SEC002", "SEC048"}),
+        note="`case_worker` has no grant on the table, but is a member of its "
+        "owner, and the table does not force RLS: it reads every tenant's row. "
+        "SEC002 reports the table.",
+        sql=_OWNED + "ALTER TABLE public.pages NO FORCE ROW LEVEL SECURITY;",
+    ),
+    Case(
+        name="sec048-owner-bound-by-force-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same membership with RLS forced. `case_worker` reads no row.",
+        sql=_OWNED,
+    ),
+    Case(
+        name="sec050-policy-without-bucket",
+        kind="positive",
+        expect=frozenset({"SEC050"}),
+        note="Written with the bucket `team` in mind, but it never says so: a "
+        "signed-in user also reads `shared/` in the bucket `payroll`.",
+        schemas=("public", "storage"),
+        sql=_storage_objects("name NOT LIKE '%.tmp'"),
+    ),
+    Case(
+        name="sec050-bucket-in-restrictive-policy-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same policy, with the bucket named in the restrictive one. "
+        "Does not read the file in `payroll`.",
+        schemas=("public", "storage"),
+        sql=_storage_objects("bucket_id = 'team'"),
+    ),
+    Case(
+        name="sec051-published-table-without-rls",
+        kind="positive",
+        expect=frozenset({"SEC032", "SEC049", "SEC051"}),
+        note="The publication covers all tables, and RLS is off on this one, so its "
+        "change stream carries both tenants' rows and there is no policy to "
+        "filter them by. (Realtime itself was not run. By Supabase's "
+        "documentation a subscriber also needs SELECT, granted here.) SEC032 "
+        "reports the policies that are not in force, SEC049 the grant.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "ALTER TABLE public.pages DISABLE ROW LEVEL SECURITY;\n"
+        "GRANT SELECT ON public.pages TO authenticated;\n"
+        "CREATE PUBLICATION supabase_realtime FOR ALL TABLES;",
+    ),
+    Case(
+        name="sec051-published-table-with-rls-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same with RLS on. The change stream is the same, but by "
+        "Supabase's documentation Realtime sends an insert or update only to a "
+        "subscriber who may read the row. (Deletes are not checked.)",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "GRANT SELECT ON public.pages TO authenticated;\n"
+        "CREATE PUBLICATION supabase_realtime FOR ALL TABLES;",
+    ),
+    Case(
+        name="sec052-view-over-auth-users",
+        kind="positive",
+        expect=frozenset({"SEC052"}),
+        note="A signed-in user may not read `auth.users`, but reads every account "
+        "through the view.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "CREATE VIEW public.people AS "
+        "SELECT id, raw_app_meta_data FROM auth.users;\n"
+        "GRANT SELECT ON public.people TO authenticated;",
+    ),
+    Case(
+        name="sec052-view-of-own-account-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same view limited to the caller. A signed-in user reads one "
+        "account, their own.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "CREATE VIEW public.people AS SELECT id, raw_app_meta_data "
+        "FROM auth.users WHERE id = (SELECT auth.uid());\n"
+        "GRANT SELECT ON public.people TO authenticated;",
+    ),
+    Case(
+        name="sec053-foreign-table-granted-to-anon",
+        kind="positive",
+        expect=frozenset({"SEC053"}),
+        note="`anon` reads the remote row. A policy cannot help: Postgres refuses "
+        "to enable RLS on a foreign table.",
+        sql=_foreign_customers("anon"),
+    ),
+    Case(
+        name="sec053-foreign-table-for-backend-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same table, granted to a backend role only: a permission error "
+        "for `anon`.",
+        sql=_foreign_customers("app_owner"),
+    ),
+    Case(
+        name="sec054-matview-granted-to-anon",
+        kind="positive",
+        expect=frozenset({"SEC054", "VIEW003"}),
+        note="A client with no JWT reads every tenant's row. VIEW003 reports the "
+        "materialized view itself.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "CREATE MATERIALIZED VIEW public.slugs AS SELECT slug FROM public.pages;\n"
+        "GRANT SELECT ON public.slugs TO anon;",
+    ),
+    Case(
+        name="sec054-invoker-view-granted-to-anon-safe",
+        kind="negative",
+        expect=frozenset(),
+        note="The same query as a plain view that runs with the caller's rights. "
+        "A client with no JWT reads no row, even with SELECT on the table.",
+        sql=_soft_delete_floor("pages", _TENANT_ALL)
+        + "CREATE VIEW public.slugs WITH (security_invoker = true, "
+        "security_barrier = true) AS SELECT slug FROM public.pages;\n"
+        "GRANT SELECT ON public.slugs, public.pages TO anon;",
     ),
 ]

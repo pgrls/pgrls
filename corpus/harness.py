@@ -87,8 +87,16 @@ END $$;
 
 # Fresh, isolated namespace per case. Dropping `public` clears every
 # table/policy/index the previous case created so findings never leak
-# across cases. `auth` (the prelude) is intentionally preserved.
-_RESET = "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"
+# across cases. `auth` (the prelude) is intentionally preserved. A publication,
+# a foreign server and a role live outside any schema, so the ones that cases
+# create are dropped by name.
+_RESET = """
+DROP SCHEMA IF EXISTS public, storage CASCADE;
+CREATE SCHEMA public;
+DROP PUBLICATION IF EXISTS supabase_realtime;
+DROP SERVER IF EXISTS case_files CASCADE;
+DROP ROLE IF EXISTS case_bypass, case_worker;
+"""
 
 
 def corpus_rules() -> list[Rule]:
@@ -158,16 +166,22 @@ def measure(conn_url: str, cases: list[Case] = CASES) -> list[CaseResult]:
     with psycopg.connect(conn_url, autocommit=True) as conn:
         with conn.cursor() as cur:
             cur.execute(_PRELUDE)
-        for case in cases:
+        try:
+            for case in cases:
+                with conn.cursor() as cur:
+                    cur.execute(_RESET)
+                    cur.execute(case.sql)
+                schema = introspect(conn, list(case.schemas))
+                fired: set[str] = set()
+                for rule in rules:
+                    for v in rule.check(schema, {}):
+                        fired.add(v.rule_id)
+                results.append(CaseResult(case=case, fired=frozenset(fired)))
+        finally:
+            # A BYPASSRLS role left behind would show up in whatever uses
+            # this server next.
             with conn.cursor() as cur:
                 cur.execute(_RESET)
-                cur.execute(case.sql)
-            schema = introspect(conn, ["public"])
-            fired: set[str] = set()
-            for rule in rules:
-                for v in rule.check(schema, {}):
-                    fired.add(v.rule_id)
-            results.append(CaseResult(case=case, fired=frozenset(fired)))
     return results
 
 
