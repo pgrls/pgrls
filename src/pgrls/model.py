@@ -668,7 +668,7 @@ class Table:
     # publications are expanded, not just explicit `ADD TABLE` members) —
     # populated in snapshot v22+. SEC051 reads this to flag an RLS-off table in
     # the Supabase `supabase_realtime` publication (whose row changes Realtime
-    # then broadcasts unfiltered). Sorted for snapshot determinism; emitted only
+    # then sends without a policy check). Sorted for snapshot determinism; emitted only
     # when non-empty so a table in no publication round-trips byte-identically
     # apart from the version bump (mirrors `inherits` / `foreign_keys`). Default
     # `()` keeps callers that construct `Table(...)` without it (unit tests)

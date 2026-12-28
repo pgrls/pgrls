@@ -148,8 +148,9 @@ row the reader cannot select), `SEC048` (low-trust role can reach an
 RLS table's owner that is not `FORCE`'d, so `SET ROLE` bypasses every
 policy), `SEC049` (PostgREST-exposed table readable by a low-trust
 role), `SEC050` (Storage policy not scoped to a bucket — cross-bucket
-access), `SEC051` (Realtime-published table has RLS disabled, so the WAL
-broadcast is unfiltered), and `SEC055` (tenant policy still uses the
+access), `SEC051` (Realtime-published table has RLS disabled, so
+subscribers with `SELECT` receive every tenant's row changes), and
+`SEC055` (tenant policy still uses the
 silent `current_setting(…, true)` binding form after the schema adopted
 a raising `require_*` helper — a half-finished conversion that 404s
 where the converted policies fail loudly); and info `PERF005` (RLS table
