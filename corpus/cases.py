@@ -677,8 +677,8 @@ GRANT SELECT ON public.psql_exposed TO authenticated;
         name="sec033-user-metadata-tenant",
         kind="positive",
         expect=frozenset({"SEC033"}),
-        note="The tenant id is read from `user_metadata`, which the user can "
-        "edit: with tenant B's id there, tenant B's row is read.",
+        note="The tenant id is read from `user_metadata`, which Supabase Auth lets "
+        "users change for themselves: with tenant B's id there, tenant B's row is read.",
         sql=_soft_delete_floor(
             "pages",
             "FOR ALL TO authenticated USING (tenant_id = "
@@ -689,8 +689,8 @@ GRANT SELECT ON public.psql_exposed TO authenticated;
         name="sec033-app-metadata-tenant-safe",
         kind="negative",
         expect=frozenset(),
-        note="The same shape on `app_metadata`, which only the service role can "
-        "write. Tenant B's id in `user_metadata` does not read its row.",
+        note="The same shape on `app_metadata`, which Supabase Auth lets only an admin "
+        "change. Tenant B's id in `user_metadata` does not read its row.",
         sql=_soft_delete_floor(
             "pages",
             "FOR ALL TO authenticated USING (tenant_id = "
