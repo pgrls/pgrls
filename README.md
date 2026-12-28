@@ -1110,8 +1110,8 @@ dashboard plumbing. Use `--format json` instead of `--format sarif` if you
 want to pipe to `jq`, build your own dashboard, or keep the report as a build
 artifact.
 
-A live database has no source lines. To see findings on the lines of the PR
-diff, lint the SQL files themselves (no database, no upload step):
+A live database has no source lines. For findings that carry a file and line,
+lint the SQL files themselves (no database, no upload step):
 
 ```yaml
       - name: Annotate the migrations

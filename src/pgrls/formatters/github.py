@@ -23,7 +23,7 @@ A live database, a snapshot, or SQL piped to stdin has no file to point
 at, so those annotations land in the run summary (still surfaced on the
 PR's "Checks" tab). The `title` carries the rule id and qualified
 location so each annotation is self-describing either way. No `col=`:
-GitHub rejects columns on an annotation that spans lines.
+GitHub supports columns only on an annotation of a single line.
 
 Message and title text are escaped per GitHub's workflow-command
 rules so a `%`, newline, `:`, or `,` in a rule message or a quoted

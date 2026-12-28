@@ -1114,8 +1114,8 @@ These are intentional in the current release. Do not invent capabilities.
   info→notice, and a clean run emits nothing). With
   `--sql-file FILE`, github and sarif findings carry the file and lines
   of the statement that defines the object (the last `CREATE`, or the
-  `ALTER POLICY` that last wrote the predicate), so they land on the PR
-  diff; repeat `--sql-file` per migration rather than piping them, since
+  `ALTER POLICY` that last wrote the predicate), so GitHub can tie them to
+  those lines; repeat `--sql-file` per migration rather than piping them, since
   stdin has no file to name. Every other source (a live database,
   `--migrations`, `--snapshot`) has no line to give, and its github
   annotations land in the run summary. `--format junit` emits a JUnit XML
