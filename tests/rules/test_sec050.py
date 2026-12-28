@@ -321,6 +321,13 @@ _WRITE_CASES = {
         ["FOR ALL TO authenticated USING (bucket_id = 'a') WITH CHECK (false)"],
         set(), [],
     ),
+    "all_restrictive_bars_the_update": (
+        ["FOR ALL TO authenticated USING (bucket_id = 'a') WITH CHECK (owner_id = 'u')",
+         "FOR SELECT TO authenticated USING (true)",
+         "AS RESTRICTIVE FOR UPDATE TO authenticated USING (bucket_id = 'b')"
+         " WITH CHECK (owner_id = 'u')"],
+        {"insert"}, ["p0"],
+    ),
 }
 
 

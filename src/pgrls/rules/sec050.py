@@ -214,9 +214,18 @@ def _floored(table: Table, role: str, command: str) -> bool:
 
 def _movable_to(policy: Policy, table: Table, role: str) -> set[str]:
     """Where an ordinary UPDATE by ``role`` under ``policy`` can move an object
-    ("" for any bucket). Empty when the read policies keep it in its bucket, or
-    when that is not known."""
+    ("" for any bucket). Empty when the read policies keep it in its bucket,
+    when a restrictive policy bars the UPDATE, or when that is not known."""
     source = _named_buckets(policy.using_ast, table)
+    for floor in table.policies:
+        if (
+            not floor.permissive
+            and floor.command in ("ALL", "UPDATE")
+            and _applies_to(floor, role)
+        ):
+            kept = _named_buckets(floor.using_ast, table)
+            if kept is not None and source is not None and not kept & source:
+                return set()  # no object of these buckets can be updated
     sees_source = policy.command == "ALL"
     targets: set[str] = set()
     for reader in table.policies:

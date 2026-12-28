@@ -3823,7 +3823,8 @@ It is deliberately narrow to stay low-FP:
   the table is bucket-floored regardless of the permissive policies, so SEC050
   does not report the row-reach clause. For the write side, the restrictive
   policy must cover the command and the role, and name the bucket in the clause
-  that checks the new row.
+  that checks the new row. Naming any bucket there is enough, so a write that a
+  restrictive policy lets into a *different* bucket is missed.
 * It only examines `storage.objects` (the Supabase convention), so a database
   with no `storage` schema produces no findings — the same "don't flood every
   project" discipline as [SEC044](#rule-sec044) / [SEC048](#rule-sec048).
